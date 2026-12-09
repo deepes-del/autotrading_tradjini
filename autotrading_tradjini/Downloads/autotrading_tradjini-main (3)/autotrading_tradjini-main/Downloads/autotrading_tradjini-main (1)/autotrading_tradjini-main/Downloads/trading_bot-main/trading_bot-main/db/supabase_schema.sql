@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS users (
     password TEXT NOT NULL,
     status TEXT DEFAULT 'pending',  -- pending / approved / blocked
     bot_running BOOLEAN DEFAULT FALSE,
+    trading_mode TEXT NOT NULL DEFAULT 'BUYER',
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -68,26 +69,58 @@ CREATE TABLE IF NOT EXISTS strategy_trades (
     entry_price     numeric(12, 2) NOT NULL,
     sl              numeric(12, 2) NOT NULL,
     target          numeric(12, 2) NOT NULL,
+    strategy_name   text,
+    trading_mode    text        NOT NULL DEFAULT 'BUYER',
+    option_type     text,
+    exchange        text        NOT NULL DEFAULT 'NFO',
+    index_name      text,
     created_at      timestamptz NOT NULL DEFAULT now()
 );
 
 -- 7. BROKER TRADES (Actual Executions)
 CREATE TABLE IF NOT EXISTS broker_trades (
-    id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id         text        NOT NULL,
-    strategy_trade_id uuid      REFERENCES strategy_trades(id),
-    symbol          text        NOT NULL,
-    side            text        NOT NULL DEFAULT 'BUY',
-    qty             integer     NOT NULL,
-    executed_price  numeric(12, 2) NOT NULL,
-    exit_price      numeric(12, 2),
-    sl              numeric(12, 2) NOT NULL,
-    target          numeric(12, 2) NOT NULL,
-    status          text        NOT NULL DEFAULT 'OPEN', -- OPEN / CLOSED
-    broker_order_id text        NOT NULL,
-    created_at      timestamptz NOT NULL DEFAULT now(),
-    closed_at       timestamptz
+    id                 uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id            text        NOT NULL,
+    strategy_trade_id  uuid        REFERENCES strategy_trades(id),
+    symbol             text        NOT NULL,
+    sym_id             text,
+    exchange           text        NOT NULL DEFAULT 'NFO',
+    option_type        text,
+    index_name         text,
+    strategy_name      text,
+    trading_mode       text        NOT NULL DEFAULT 'BUYER',
+    side               text        NOT NULL DEFAULT 'BUY',
+    entry_side         text,
+    exit_side          text,
+    qty                integer     NOT NULL,
+    executed_entry_qty integer,
+    executed_exit_qty  integer     NOT NULL DEFAULT 0,
+    remaining_qty      integer,
+    executed_price     numeric(12, 2) NOT NULL,
+    exit_price         numeric(12, 2),
+    sl                 numeric(12, 2) NOT NULL,
+    target             numeric(12, 2) NOT NULL,
+    realized_pnl       numeric(12, 2) NOT NULL DEFAULT 0,
+    unrealized_pnl     numeric(12, 2) NOT NULL DEFAULT 0,
+    status             text        NOT NULL DEFAULT 'OPEN', -- OPEN / CLOSED
+    exit_reason        text,
+    signal_direction   text,
+    broker_order_id    text        NOT NULL,
+    broker_trade_id    text,
+    sl_order_id        text,
+    exit_order_ids     jsonb       NOT NULL DEFAULT '[]'::jsonb,
+    broker_trade_ids   jsonb       NOT NULL DEFAULT '[]'::jsonb,
+    entry_timestamp    timestamptz,
+    created_at         timestamptz NOT NULL DEFAULT now(),
+    closed_at          timestamptz,
+    last_synced_at     timestamptz
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_broker_trades_user_order_unique
+    ON broker_trades (user_id, broker_order_id);
+
+CREATE INDEX IF NOT EXISTS idx_broker_trades_user_status
+    ON broker_trades (user_id, status);
 
 -- 8. BROKER CONFIGS TABLE (Persistent BYOK Settings)
 CREATE TABLE IF NOT EXISTS broker_configs (
@@ -129,6 +162,7 @@ CREATE TABLE IF NOT EXISTS bot_configs (
     index_name      text        NOT NULL,        -- NIFTY or BANKNIFTY
     strategy_name   text        NOT NULL DEFAULT 'strategy_one',
     mode            text        NOT NULL DEFAULT 'default',
+    trading_mode    text        NOT NULL DEFAULT 'BUYER',
     sl_points       integer     NOT NULL DEFAULT 25,
     target_points   integer     NOT NULL DEFAULT 50,
     lots            integer     NOT NULL DEFAULT 1,

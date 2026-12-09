@@ -12,6 +12,7 @@ import io
 import logging
 import threading
 import time
+import uuid
 from urllib.parse import quote
 
 import pandas as pd
@@ -306,14 +307,15 @@ def _batch_insert_instruments(supabase, records: list[dict], retries: int = 3) -
 # ─────────────────────────────────────────────────────────────
 
 def _get_spot_yfinance(ticker_symbol: str) -> float | None:
-    """Fetch current index spot via yfinance. Used at startup/build time only."""
+    """Fetch current index spot via bounded-timeout safe_yf_download. Used at startup/build time only."""
     try:
-        import yfinance as yf
-        df = yf.download(ticker_symbol, period="1d", interval="1m", progress=False)
-        if not df.empty:
+        import data_fetcher
+        df = data_fetcher.safe_yf_download(ticker_symbol, interval="1m", period="1d", retries=2, delay=1, timeout=10)
+        if df is not None and not df.empty:
             if isinstance(df.columns, pd.MultiIndex):
                 df.columns = df.columns.get_level_values(0)
-            return float(df['Close'].iloc[-1])
+            if "Close" in df.columns and not df["Close"].dropna().empty:
+                return float(df["Close"].dropna().iloc[-1])
     except Exception as exc:
         logging.warning(f"[SPOT] yfinance fetch failed for {ticker_symbol}: {exc}")
     return None
@@ -1201,39 +1203,367 @@ def _extract_order_id(payload) -> str | None:
     return str(order_id) if order_id else None
 
 
-def verify_broker_order_placed(user_id: str, symboltoken: str, qty: int, side: str, remarks: str) -> str | None:
+def _request_strict(
+    method: str,
+    path: str,
+    user_id: str,
+    params: dict | None = None,
+    data: dict | None = None,
+    timeout: int = 15,
+) -> dict:
+    """
+    Execute a Tradejini API request and distinguish success from API failure / auth failure.
+    Returns {"ok": bool, "data": any, "auth_error": bool, "error": str | None, "status_code": int | None}.
+    """
+    url = f"{BASE_URL}{path}"
+    _log_auth_check(user_id, path)
+
+    def _call():
+        m = method.upper()
+        if m == "GET":
+            return requests.get(url, headers=_headers(user_id), params=params, timeout=timeout)
+        if m == "POST":
+            return requests.post(
+                url,
+                headers=_headers(user_id, "application/x-www-form-urlencoded"),
+                data=data,
+                timeout=timeout,
+            )
+        if m == "PUT":
+            return requests.put(
+                url,
+                headers=_headers(user_id, "application/x-www-form-urlencoded"),
+                data=data,
+                timeout=timeout,
+            )
+        if m == "DELETE":
+            return requests.delete(url, headers=_headers(user_id), params=params, timeout=timeout)
+        raise ValueError(f"Unsupported HTTP method: {method}")
+
+    try:
+        response = _call()
+        if response.status_code == 200 and not _is_auth_error(response):
+            payload = _response_payload(response)
+            if isinstance(payload, dict) and str(payload.get("s", "")).lower() == "error":
+                msg = payload.get("msg") or payload.get("message") or payload.get("errmsg") or "Broker API error"
+                return {"ok": False, "data": payload, "auth_error": False, "error": str(msg), "status_code": 200}
+            return {"ok": True, "data": payload, "auth_error": False, "error": None, "status_code": 200}
+
+        if _is_auth_error(response):
+            logging.warning(f"[SESSION EXPIRED]\n\nUser: {user_id}")
+            from session_manager import attempt_broker_auto_login
+            if attempt_broker_auto_login(user_id):
+                response = _call()
+                if response.status_code == 200 and not _is_auth_error(response):
+                    payload = _response_payload(response)
+                    return {"ok": True, "data": payload, "auth_error": False, "error": None, "status_code": 200}
+            _handle_401(user_id, url)
+            return {
+                "ok": False,
+                "data": None,
+                "auth_error": True,
+                "error": "Broker session expired or unauthorized",
+                "status_code": response.status_code,
+            }
+
+        logging.error(
+            f"[API FAIL] {method.upper()} {url} | Status: {response.status_code} | Response: {response.text}"
+        )
+        return {
+            "ok": False,
+            "data": _response_payload(response),
+            "auth_error": False,
+            "error": f"HTTP {response.status_code}: {response.text[:200]}",
+            "status_code": response.status_code,
+        }
+    except Exception as exc:
+        logging.error(f"[API EXCEPTION] {method.upper()} {url} | Error: {exc}")
+        return {"ok": False, "data": None, "auth_error": False, "error": str(exc), "status_code": None}
+
+
+def _put_form(path: str, user_id: str, payload: dict):
+    res = _request_strict("PUT", path, user_id, data=payload)
+    return res["data"] if res["ok"] else None
+
+
+def get_broker_positions(user_id: str) -> dict:
+    """
+    Fetch actual broker positions via GET /api/oms/positions.
+    Returns {"ok": bool, "positions": list[dict], "auth_error": bool, "error": str | None}.
+    NEVER returns ok=True if the API request failed.
+    """
+    res = _request_strict("GET", "/api/oms/positions", user_id, timeout=15)
+    if not res["ok"]:
+        return {
+            "ok": False,
+            "positions": [],
+            "auth_error": res["auth_error"],
+            "error": res["error"],
+        }
+
+    payload = res["data"]
+    if not isinstance(payload, (dict, list)):
+        return {
+            "ok": False,
+            "positions": [],
+            "auth_error": False,
+            "error": "Invalid positions payload format",
+        }
+    if isinstance(payload, dict) and str(payload.get("s", "")).lower() not in ("ok", ""):
+        return {
+            "ok": False,
+            "positions": [],
+            "auth_error": False,
+            "error": str(payload.get("msg") or payload.get("message") or "Positions error"),
+        }
+
+    rows = [r for r in _extract_rows(payload) if isinstance(r, dict)]
+    return {"ok": True, "positions": rows, "auth_error": False, "error": None}
+
+
+def get_broker_orders(user_id: str) -> dict:
+    """
+    Fetch today's broker order book via GET /api/oms/orders.
+    Returns {"ok": bool, "orders": list[dict], "auth_error": bool, "error": str | None}.
+    """
+    res = _request_strict("GET", "/api/oms/orders", user_id, timeout=15)
+    if not res["ok"]:
+        return {
+            "ok": False,
+            "orders": [],
+            "auth_error": res["auth_error"],
+            "error": res["error"],
+        }
+    rows = [r for r in _extract_rows(res["data"]) if isinstance(r, dict)]
+    return {"ok": True, "orders": rows, "auth_error": False, "error": None}
+
+
+def get_broker_trades(user_id: str) -> dict:
+    """
+    Fetch today's executed fills via GET /api/oms/trades.
+    Returns {"ok": bool, "trades": list[dict], "auth_error": bool, "error": str | None}.
+    """
+    res = _request_strict("GET", "/api/oms/trades", user_id, timeout=15)
+    if not res["ok"]:
+        return {
+            "ok": False,
+            "trades": [],
+            "auth_error": res["auth_error"],
+            "error": res["error"],
+        }
+    rows = [r for r in _extract_rows(res["data"]) if isinstance(r, dict)]
+    return {"ok": True, "trades": rows, "auth_error": False, "error": None}
+
+
+def get_broker_limits(user_id: str) -> dict:
+    """
+    Fetch account cash/margin limits via GET /api/oms/limits.
+    Returns {"ok": bool, "limits": list[dict], "available_margin": float | None, "available_cash": float | None, "error": str | None}.
+    """
+    res = _request_strict("GET", "/api/oms/limits", user_id, timeout=15)
+    if not res["ok"]:
+        return {
+            "ok": False,
+            "limits": [],
+            "available_margin": None,
+            "available_cash": None,
+            "auth_error": res["auth_error"],
+            "error": res["error"],
+        }
+    rows = [r for r in _extract_rows(res["data"]) if isinstance(r, dict)]
+    avail_margin = None
+    avail_cash = None
+    for row in rows:
+        m = row.get("availMargin") or row.get("availableMargin") or row.get("netMargin")
+        c = row.get("availCash") or row.get("availableCash") or row.get("cash")
+        if m is not None:
+            try:
+                avail_margin = (avail_margin or 0.0) + float(m)
+            except (TypeError, ValueError):
+                pass
+        if c is not None:
+            try:
+                avail_cash = (avail_cash or 0.0) + float(c)
+            except (TypeError, ValueError):
+                pass
+    return {
+        "ok": True,
+        "limits": rows,
+        "available_margin": avail_margin,
+        "available_cash": avail_cash,
+        "auth_error": False,
+        "error": None,
+    }
+
+
+def check_order_margin(
+    user_id: str,
+    sym_id: str,
+    qty: int,
+    side: str,
+    order_type: str = "market",
+    product: str = "intraday",
+) -> dict:
+    """
+    Validate margin & available funds via POST /api/oms/margin (and fallback GET /api/oms/limits).
+    Returns {"ok": bool, "sufficient": bool, "required_margin": float | None,
+             "available_margin": float | None, "shortfall": float, "reason": str | None, "raw": any}.
+    """
+    payload = {
+        "symId": str(sym_id),
+        "qty": int(qty),
+        "side": str(side).lower(),
+        "type": str(order_type).lower(),
+        "product": str(product).lower(),
+    }
+    res = _request_strict("POST", "/api/oms/margin", user_id, data=payload, timeout=15)
+    if res["ok"] and isinstance(res["data"], dict):
+        d = res["data"].get("d") if isinstance(res["data"].get("d"), dict) else res["data"].get("data")
+        if not isinstance(d, dict):
+            d = res["data"]
+        try:
+            req_m = float(d.get("requiredMargin") or d.get("marginRequired") or 0.0)
+        except (TypeError, ValueError):
+            req_m = 0.0
+        try:
+            avail_m = float(d.get("availableMargin") or d.get("availMargin") or 0.0)
+        except (TypeError, ValueError):
+            avail_m = 0.0
+        try:
+            shortfall = float(d.get("shortfall") or 0.0)
+        except (TypeError, ValueError):
+            shortfall = 0.0
+
+        # If API explicitly reported shortfall or available < required
+        if shortfall > 0 or (req_m > 0 and avail_m < req_m):
+            deficit = shortfall if shortfall > 0 else round(req_m - avail_m, 2)
+            return {
+                "ok": True,
+                "sufficient": False,
+                "required_margin": req_m,
+                "available_margin": avail_m,
+                "shortfall": deficit,
+                "reason": f"Insufficient margin: required ₹{req_m:.2f}, available ₹{avail_m:.2f}, shortfall ₹{deficit:.2f}",
+                "raw": res["data"],
+            }
+        return {
+            "ok": True,
+            "sufficient": True,
+            "required_margin": req_m,
+            "available_margin": avail_m,
+            "shortfall": 0.0,
+            "reason": None,
+            "raw": res["data"],
+        }
+
+    # Margin endpoint failed — check limits so we don't blindly enter uncovered short trades
+    limits = get_broker_limits(user_id)
+    if limits["ok"] and limits["available_margin"] is not None:
+        if limits["available_margin"] <= 0:
+            return {
+                "ok": False,
+                "sufficient": False,
+                "required_margin": None,
+                "available_margin": limits["available_margin"],
+                "shortfall": 0.0,
+                "reason": f"Available margin is ₹{limits['available_margin']:.2f} (margin API error: {res['error']})",
+                "raw": res["data"],
+            }
+        # Cannot verify exact required margin for short selling without margin endpoint
+        return {
+            "ok": False,
+            "sufficient": False,
+            "required_margin": None,
+            "available_margin": limits["available_margin"],
+            "shortfall": 0.0,
+            "reason": f"Unable to verify required margin via broker API ({res['error']})",
+            "raw": res["data"],
+        }
+
+    return {
+        "ok": False,
+        "sufficient": False,
+        "required_margin": None,
+        "available_margin": None,
+        "shortfall": 0.0,
+        "reason": f"Margin & funds check failed: {res['error'] or limits.get('error')}",
+        "raw": res["data"],
+    }
+
+
+def get_lot_size_for_symbol(index_name: str, sym_id: str | None = None) -> int:
+    """Return exchange lot size for NIFTY/BANKNIFTY."""
+    idx = (index_name or "NIFTY").upper()
+    return 30 if idx == "BANKNIFTY" else 65
+
+
+def validate_order_quantity(index_name: str, qty: int, sym_id: str | None = None) -> tuple[bool, int, str]:
+    """Validate quantity is positive and a clean multiple of lot size."""
+    try:
+        qty_int = int(qty)
+    except (TypeError, ValueError):
+        return False, 0, f"Invalid quantity: {qty!r}"
+
+    lot_size = get_lot_size_for_symbol(index_name, sym_id=sym_id)
+    if qty_int <= 0:
+        return False, 0, f"Quantity must be positive, got {qty_int}"
+    if qty_int % lot_size != 0:
+        return False, 0, f"Quantity {qty_int} is not a multiple of {index_name} lot size ({lot_size})"
+    return True, qty_int, "ok"
+
+
+def _unique_remarks(prefix: str) -> str:
+    """Generate an alphanumeric per-order remark tag <= 16 chars."""
+    clean = "".join(ch for ch in str(prefix).upper() if ch.isalnum())[:8]
+    return f"{clean}{uuid.uuid4().hex[:6].upper()}"
+
+
+def verify_broker_order_placed(
+    user_id: str,
+    symboltoken: str,
+    qty: int,
+    side: str,
+    remarks: str,
+    exclude_order_ids: set[str] | None = None,
+) -> str | None:
     """
     Check the broker's order book for a matching order to prevent duplicate execution.
-    Looks for orders placed recently (matching symboltoken, qty, side, and remarks).
+    Uses unique per-order remarks and optional excluded order IDs.
     Returns the order ID if found, otherwise None.
     """
     try:
-        logging.info(f"[ORDER SAFETY] Checking order book for duplicate check... user={user_id} token={symboltoken} side={side}")
-        res = _get("/api/oms/orders", user_id)
-        orders = _extract_rows(res)
+        logging.info(f"[ORDER SAFETY] Checking order book for duplicate check... user={user_id} token={symboltoken} side={side} remarks={remarks}")
+        orders_res = get_broker_orders(user_id)
+        if not orders_res["ok"]:
+            return None
+        orders = orders_res["orders"]
+        excluded = {str(x) for x in (exclude_order_ids or set())}
 
         for order in orders:
             ord_tok = order.get("symId")
             try:
-                ord_qty = int(order.get("qty") or 0)
-            except ValueError:
+                ord_qty = int(float(order.get("qty") or 0))
+            except (TypeError, ValueError):
                 ord_qty = 0
 
             ord_side = str(order.get("side", "")).lower()
             ord_remarks = str(order.get("remarks", ""))
+            order_id = str(order.get("orderId") or order.get("orderid") or "")
 
-            # Check matches
-            if (str(ord_tok) == str(symboltoken) and 
-                int(ord_qty) == int(qty) and 
-                ord_side == side.lower() and 
-                ord_remarks == remarks):
+            if order_id and order_id in excluded:
+                continue
 
+            if (
+                str(ord_tok) == str(symboltoken)
+                and int(ord_qty) == int(qty)
+                and ord_side == side.lower()
+                and ord_remarks == remarks
+            ):
                 status = str(order.get("status", "")).lower()
                 if status not in ("rejected", "cancelled", "canceled"):
-                    order_id = order.get("orderId") or order.get("orderid")
                     if order_id:
                         logging.info(f"[ORDER SAFETY] Duplicate order verified! Found existing order {order_id} with status {status}")
-                        return str(order_id)
+                        return order_id
     except Exception as exc:
         logging.error(f"[ORDER SAFETY] Error verifying broker state: {exc}")
     return None
@@ -1242,12 +1572,16 @@ def verify_broker_order_placed(user_id: str, symboltoken: str, qty: int, side: s
 def place_order_tradejini(user_id: str, payload: dict) -> dict:
     """
     Central function to place orders with Tradejini.
-    Returns structured result: {success, order_id, message, raw}
+    Returns structured result: {success, order_id, message, raw, uncertain}
     NEVER retries order placement.
     If the response is unclear, verifies broker state to prevent duplicate trades.
     """
-    def _fail(msg: str, raw=None) -> dict:
-        return {"success": False, "order_id": None, "message": msg, "raw": raw}
+    def _fail(msg: str, raw=None, uncertain: bool = False) -> dict:
+        return {"success": False, "order_id": None, "message": msg, "raw": raw, "uncertain": uncertain}
+
+    payload = dict(payload)
+    if not payload.get("remarks"):
+        payload["remarks"] = _unique_remarks("BOTORD")
 
     # 1. Dynamic Market Protection (mktProt) for MARKET / STOPMARKET orders
     if str(payload.get("type")).lower() in ("market", "stopmarket"):
@@ -1286,7 +1620,7 @@ def place_order_tradejini(user_id: str, payload: dict) -> dict:
                 order_id = _extract_order_id(res)
                 if order_id:
                     logging.info(f"[ORDER SUCCESS] {payload.get('remarks')} | ID: {order_id}")
-                    return {"success": True, "order_id": order_id, "message": broker_msg, "raw": res}
+                    return {"success": True, "order_id": order_id, "message": broker_msg, "raw": res, "uncertain": False}
                 else:
                     last_msg = "Broker returned ok but no order ID"
                     last_raw = res
@@ -1311,14 +1645,14 @@ def place_order_tradejini(user_id: str, payload: dict) -> dict:
         )
         if existing_order_id:
             logging.info(f"[ORDER SAFETY] Unclear placement verified as SUCCESS with ID: {existing_order_id}")
-            return {"success": True, "order_id": existing_order_id, "message": "Verified from order book", "raw": last_raw}
+            return {"success": True, "order_id": existing_order_id, "message": "Verified from order book", "raw": last_raw, "uncertain": False}
 
     logging.error(f"[ORDER FATAL] Placement failed for {payload.get('remarks')} | msg={last_msg}")
-    return _fail(last_msg, last_raw)
+    return _fail(last_msg, last_raw, uncertain=unclear)
 
 
 def place_buy_order(user_id: str, symboltoken: str, symbol: str, qty: int) -> dict:
-    """Returns structured result dict from place_order_tradejini."""
+    """Buyer entry (BUY MARKET). Returns structured result dict from place_order_tradejini."""
     payload = {
         "symId": str(symboltoken),
         "qty": int(qty),
@@ -1326,7 +1660,35 @@ def place_buy_order(user_id: str, symboltoken: str, symbol: str, qty: int) -> di
         "type": "market",
         "product": "intraday",
         "validity": "day",
-        "remarks": "BOTBUY",
+        "remarks": _unique_remarks("BOTBUY"),
+    }
+    return place_order_tradejini(user_id, payload)
+
+
+def place_sell_entry_order(user_id: str, symboltoken: str, symbol: str, qty: int) -> dict:
+    """Seller entry (SELL MARKET). Returns structured result dict from place_order_tradejini."""
+    payload = {
+        "symId": str(symboltoken),
+        "qty": int(qty),
+        "side": "sell",
+        "type": "market",
+        "product": "intraday",
+        "validity": "day",
+        "remarks": _unique_remarks("BOTSELL"),
+    }
+    return place_order_tradejini(user_id, payload)
+
+
+def place_buy_exit_order(user_id: str, symboltoken: str, symbol: str, qty: int) -> dict:
+    """Seller exit (BUY MARKET). Returns structured result dict from place_order_tradejini."""
+    payload = {
+        "symId": str(symboltoken),
+        "qty": int(qty),
+        "side": "buy",
+        "type": "market",
+        "product": "intraday",
+        "validity": "day",
+        "remarks": _unique_remarks("BOTBEXIT"),
     }
     return place_order_tradejini(user_id, payload)
 
@@ -1337,23 +1699,24 @@ def place_sl_order(
     symbol: str,
     qty: int,
     trigger_price: float,
+    side: str = "sell",
 ) -> dict:
-    """Returns structured result dict from place_order_tradejini."""
+    """Place a protective stop-loss order (side='sell' for Buyer, side='buy' for Seller)."""
     payload = {
         "symId": str(symboltoken),
         "qty": int(qty),
-        "side": "sell",
+        "side": str(side).lower(),
         "type": "stopmarket",
         "product": "intraday",
         "trigPrice": round(float(trigger_price), 2),
         "validity": "day",
-        "remarks": "BOTSL",
+        "remarks": _unique_remarks("BOTSL"),
     }
     return place_order_tradejini(user_id, payload)
 
 
 def place_sell_order(user_id: str, symboltoken: str, symbol: str, qty: int) -> dict:
-    """Returns structured result dict from place_order_tradejini."""
+    """Buyer exit (SELL MARKET). Returns structured result dict from place_order_tradejini."""
     payload = {
         "symId": str(symboltoken),
         "qty": int(qty),
@@ -1361,9 +1724,152 @@ def place_sell_order(user_id: str, symboltoken: str, symbol: str, qty: int) -> d
         "type": "market",
         "product": "intraday",
         "validity": "day",
-        "remarks": "BOTEXIT",
+        "remarks": _unique_remarks("BOTEXIT"),
     }
     return place_order_tradejini(user_id, payload)
+
+
+def modify_sl_order_qty(
+    user_id: str,
+    sl_order_id: str,
+    symboltoken: str,
+    symbol: str,
+    new_qty: int,
+    trigger_price: float,
+    side: str = "sell",
+) -> str | None:
+    """
+    Adjust an active broker SL order when partial exit reduces open quantity.
+    Tries PUT /api/oms/modify-order first; falls back to cancel + re-place SL for `new_qty`.
+    Returns the active SL order ID (or "UNKNOWN" if none could be maintained).
+    """
+    if new_qty <= 0:
+        if sl_order_id and sl_order_id != "UNKNOWN":
+            cancel_order(user_id, sl_order_id)
+        return "UNKNOWN"
+
+    if sl_order_id and sl_order_id != "UNKNOWN":
+        mod_payload = {
+            "orderId": str(sl_order_id),
+            "symId": str(symboltoken),
+            "qty": int(new_qty),
+            "side": str(side).lower(),
+            "type": "stopmarket",
+            "product": "intraday",
+            "trigPrice": round(float(trigger_price), 2),
+            "validity": "day",
+        }
+        mod_res = _put_form("/api/oms/modify-order", user_id, mod_payload)
+        if isinstance(mod_res, dict) and str(mod_res.get("s", "")).lower() == "ok":
+            logging.info(f"[SL MODIFY] Modified SL order {sl_order_id} to qty={new_qty}")
+            return str(sl_order_id)
+
+        # Fallback: cancel old SL and place a fresh SL for remaining qty
+        cancel_order(user_id, sl_order_id)
+
+    sl_res = place_sl_order(user_id, symboltoken, symbol, int(new_qty), trigger_price, side=side)
+    if sl_res.get("success") and sl_res.get("order_id"):
+        return str(sl_res["order_id"])
+    return "UNKNOWN"
+
+
+def wait_and_get_order_execution(
+    user_id: str,
+    order_id: str,
+    fallback_price: float | None = None,
+    timeout_polls: int = 4,
+    poll_interval: float = 0.4,
+) -> dict:
+    """
+    Inspect order status and actual fills from /api/oms/orders and /api/oms/trades.
+    Handles full fills, partial fills, pending orders, and rejections accurately.
+    """
+    order_details = None
+    order_status = "unknown"
+    filled_qty = 0
+    pending_qty = 0
+    avg_price = None
+    trade_ids: list[str] = []
+
+    for attempt in range(max(1, timeout_polls)):
+        order_details = get_order_status(user_id, order_id)
+        if order_details:
+            order_status = str(order_details.get("status", "")).lower()
+            try:
+                total_qty = int(float(order_details.get("qty") or 0))
+            except (TypeError, ValueError):
+                total_qty = 0
+            try:
+                filled_qty = int(float(order_details.get("fillQty") or order_details.get("filledQty") or 0))
+            except (TypeError, ValueError):
+                filled_qty = 0
+            try:
+                pending_qty = int(float(order_details.get("pendingQty") or 0))
+            except (TypeError, ValueError):
+                pending_qty = max(0, total_qty - filled_qty)
+
+            if order_status in ("complete", "completed", "executed") and filled_qty == 0 and total_qty > 0:
+                filled_qty = total_qty
+                pending_qty = 0
+
+            raw_avg = order_details.get("avgPrice") or order_details.get("fillPrice") or order_details.get("price")
+            try:
+                if raw_avg is not None and float(raw_avg) > 0:
+                    avg_price = float(raw_avg)
+            except (TypeError, ValueError):
+                pass
+
+            if order_status in ("complete", "completed", "executed", "rejected", "cancelled", "canceled"):
+                break
+
+        if attempt < timeout_polls - 1:
+            time.sleep(poll_interval)
+
+    # Cross-check /api/oms/trades for exact fill price and trade IDs
+    trades_res = get_broker_trades(user_id)
+    if trades_res["ok"]:
+        matching_fills = [
+            t for t in trades_res["trades"]
+            if str(t.get("orderId") or t.get("orderid") or "") == str(order_id)
+        ]
+        if matching_fills:
+            tot_val = 0.0
+            tot_q = 0
+            for t in matching_fills:
+                tid = t.get("tradeId") or t.get("fillId") or t.get("id")
+                if tid:
+                    trade_ids.append(str(tid))
+                try:
+                    q = int(float(t.get("qty") or t.get("fillQty") or 0))
+                    p = float(t.get("price") or t.get("fillPrice") or 0.0)
+                    if q > 0 and p > 0:
+                        tot_q += q
+                        tot_val += q * p
+                except (TypeError, ValueError):
+                    continue
+            if tot_q > 0:
+                filled_qty = max(filled_qty, tot_q)
+                avg_price = round(tot_val / tot_q, 2)
+
+    if avg_price is None and fallback_price is not None:
+        avg_price = float(fallback_price)
+
+    is_complete = order_status in ("complete", "completed", "executed")
+    is_rejected = order_status in ("rejected", "cancelled", "canceled")
+    is_partial = (filled_qty > 0 and not is_complete and pending_qty > 0)
+
+    return {
+        "status": order_status,
+        "filled_qty": filled_qty,
+        "pending_qty": pending_qty,
+        "avg_price": avg_price,
+        "trade_ids": trade_ids,
+        "order": order_details,
+        "is_filled": is_complete or filled_qty > 0,
+        "is_complete": is_complete,
+        "is_partial": is_partial,
+        "is_rejected": is_rejected and filled_qty == 0,
+    }
 
 
 

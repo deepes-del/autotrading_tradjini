@@ -250,6 +250,8 @@ async function fetchUsers() {
         else if (u.active_strategy === 'strategy_three') stratName = 'Strat 3';
         else stratName = u.active_strategy;
       }
+      const tMode = (u.active_trading_mode || u.trading_mode || 'BUYER').toUpperCase();
+      const modeBadge = `<span class="badge" style="margin-top:4px;background:${tMode === 'SELLER' ? '#2d1f00' : '#002d1f'};color:${tMode === 'SELLER' ? '#fbbf24' : '#10b981'}">${tMode}</span>`;
       const configStr = u.active_mode ? `${u.active_mode === 'custom' ? 'Custom' : 'Default'} (${u.active_sl}/${u.active_target})` : '—';
       const brokerStatus = u.broker_configured 
         ? `<span class="badge badge-approved">Configured</span>`
@@ -259,7 +261,7 @@ async function fetchUsers() {
         <td class="mono">${u.user_id}</td>
         <td>${u.name}<br><small style="color:#64748b">${u.phone}</small></td>
         <td><span class="badge badge-${u.status}">${u.status.toUpperCase()}</span><br>${botStatusStr}</td>
-        <td>${stratName}</td>
+        <td>${stratName}<br>${modeBadge}</td>
         <td><small>${configStr}</small></td>
         <td>${brokerStatus}</td>
         <td><div class="actions">${approveBtn}${blockBtn}${botBtn}${detailBtn}${deleteBtn}</div></td>
@@ -393,10 +395,11 @@ async function loadStrategyTrades(uid) {
     }
     const rows = data.trades.map(t => {
       const ts = new Date(t.created_at).toLocaleString('en-IN', {timeZone:'Asia/Kolkata', hour12:false});
+      const tMode = (t.trading_mode || (t.side === 'SELL' ? 'SELLER' : 'BUYER')).toUpperCase();
       return `<tr>
         <td style="font-size:.78rem;color:#94a3b8">${ts}</td>
         <td style="font-weight:600">${t.symbol}</td>
-        <td>${t.side}</td>
+        <td>${tMode} (${t.side})</td>
         <td>${t.qty}</td>
         <td>${t.entry_price}</td>
         <td>${t.sl}</td>
@@ -407,7 +410,7 @@ async function loadStrategyTrades(uid) {
       <div style="overflow-x:auto">
         <table>
           <thead><tr>
-            <th>Time</th><th>Symbol</th><th>Side</th><th>Qty</th>
+            <th>Time</th><th>Symbol</th><th>Mode / Side</th><th>Qty</th>
             <th>Signal Entry</th><th>SL</th><th>Target</th>
           </tr></thead>
           <tbody>${rows}</tbody>
@@ -428,21 +431,49 @@ async function loadBrokerTrades(uid) {
       body.innerHTML = '<div class="empty-state"><span>📭</span>No real broker trades executed yet</div>'; return;
     }
     const rows = data.trades.map(t => {
-      const pnl     = t.exit_price ? ((t.exit_price - t.executed_price) * t.qty).toFixed(2) : '—';
-      const pnlCls  = pnl === '—' ? '' : (parseFloat(pnl) >= 0 ? 'pnl-positive' : 'pnl-negative');
-      const pnlStr  = pnl === '—' ? '—' : `${parseFloat(pnl) >= 0 ? '+' : ''}₹${pnl}`;
+      const entrySide = (t.entry_side || t.side || 'BUY').toUpperCase();
+      const tMode = (t.trading_mode || (entrySide === 'SELL' ? 'SELLER' : 'BUYER')).toUpperCase();
+      const isSeller = (tMode === 'SELLER') || (entrySide === 'SELL');
+      const entryQty = t.executed_entry_qty ?? t.qty ?? 0;
+      const statusUp = String(t.status || 'OPEN').toUpperCase();
+      const reasonUp = String(t.exit_reason || '').toUpperCase();
+      const rawExitQty = t.executed_exit_qty;
+      let exitQty = 0;
+      if (rawExitQty !== undefined && rawExitQty !== null && (Number(rawExitQty) > 0 || statusUp === 'OPEN' || reasonUp === 'ENTRY_REJECTED')) {
+        exitQty = Number(rawExitQty);
+      } else if (statusUp === 'CLOSED' && (t.exit_price !== null && t.exit_price !== undefined || t.closed_at)) {
+        exitQty = entryQty;
+      }
+      const remQty = t.remaining_qty ?? (statusUp === 'CLOSED' ? 0 : Math.max(0, entryQty - exitQty));
+
+      let pnlVal = null;
+      if (t.realized_pnl !== undefined && t.realized_pnl !== null && (Number(t.realized_pnl) !== 0 || t.status === 'CLOSED' || exitQty > 0)) {
+        pnlVal = Number(t.realized_pnl);
+      } else if (t.exit_price !== null && t.exit_price !== undefined) {
+        const diff = isSeller ? (Number(t.executed_price) - Number(t.exit_price)) : (Number(t.exit_price) - Number(t.executed_price));
+        pnlVal = diff * (exitQty || entryQty);
+      }
+      if (t.status === 'OPEN' && pnlVal === null && t.unrealized_pnl !== undefined && t.unrealized_pnl !== null) {
+        pnlVal = Number(t.unrealized_pnl);
+      }
+
+      const pnl     = pnlVal !== null ? pnlVal.toFixed(2) : '—';
+      const pnlCls  = pnl === '—' ? '' : (pnlVal >= 0 ? 'pnl-positive' : 'pnl-negative');
+      const pnlStr  = pnl === '—' ? '—' : `${pnlVal >= 0 ? '+' : ''}₹${pnl}`;
       const ts      = new Date(t.created_at).toLocaleString('en-IN', {timeZone:'Asia/Kolkata', hour12:false});
-      
+      const qtyStr  = t.status === 'OPEN' && exitQty > 0 ? `${remQty}/${entryQty} (ex ${exitQty})` : `${entryQty}`;
+      const reasonStr = t.exit_reason ? `<br><small style="color:#64748b">${t.exit_reason}</small>` : '';
+
       return `<tr>
         <td style="font-size:.78rem;color:#94a3b8">${ts}</td>
-        <td style="font-weight:600">${t.symbol}</td>
-        <td>${t.qty}</td>
+        <td style="font-weight:600">${t.symbol}<br><small style="color:${isSeller ? '#fbbf24' : '#10b981'}">${tMode} (${entrySide})</small></td>
+        <td>${qtyStr}</td>
         <td>₹${t.executed_price}</td>
         <td>${t.sl ? '₹'+t.sl : '—'}</td>
         <td>${t.target ? '₹'+t.target : '—'}</td>
         <td>${t.exit_price ? '₹'+t.exit_price : '—'}</td>
         <td class="${pnlCls}">${pnlStr}</td>
-        <td><span class="badge badge-${t.status.toLowerCase()}">${t.status}</span></td>
+        <td><span class="badge badge-${t.status.toLowerCase()}">${t.status}</span>${reasonStr}</td>
       </tr>`;
     }).join('');
     body.innerHTML = `

@@ -26,7 +26,7 @@
 
     .container {
       width: 100%;
-      max-width: 520px
+      max-width: 760px
     }
 
     h1 {
@@ -418,8 +418,165 @@
       opacity: 1;
     }
 
+    .mode-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      margin-top: 8px;
+    }
+
+    .mode-card {
+      background: #0d0f14;
+      border: 2px solid #1e293b;
+      border-radius: 12px;
+      padding: 14px;
+      cursor: pointer;
+      transition: all 0.25s ease;
+    }
+
+    .mode-card:hover {
+      border-color: #334155;
+      background: #11161f;
+    }
+
+    .mode-card.active-buyer {
+      background: rgba(16, 185, 129, 0.1);
+      border-color: #10b981;
+      box-shadow: 0 0 14px rgba(16, 185, 129, 0.18);
+    }
+
+    .mode-card.active-seller {
+      background: rgba(245, 158, 11, 0.1);
+      border-color: #f59e0b;
+      box-shadow: 0 0 14px rgba(245, 158, 11, 0.18);
+    }
+
+    .mode-title {
+      font-size: 0.92rem;
+      font-weight: 700;
+      color: #e2e8f0;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .mode-desc {
+      font-size: 0.74rem;
+      color: #94a3b8;
+      margin-top: 4px;
+      line-height: 1.4;
+    }
+
+    .health-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: #0d0f14;
+      border: 1px solid #1e293b;
+      border-radius: 10px;
+      padding: 10px 14px;
+      margin-bottom: 14px;
+      font-size: 0.78rem;
+    }
+
+    .health-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .pill {
+      padding: 3px 9px;
+      border-radius: 14px;
+      font-size: 0.72rem;
+      font-weight: 600;
+      border: 1px solid #334155;
+      background: #161b26;
+      color: #94a3b8;
+    }
+
+    .pill-ok {
+      background: rgba(16, 185, 129, 0.12);
+      border-color: #059669;
+      color: #6ee7b7;
+    }
+
+    .pill-warn {
+      background: rgba(245, 158, 11, 0.12);
+      border-color: #d97706;
+      color: #fcd34d;
+    }
+
+    .pill-err {
+      background: rgba(239, 68, 68, 0.12);
+      border-color: #dc2626;
+      color: #fca5a5;
+    }
+
+    .summary-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+
+    .pnl-pos {
+      color: #6ee7b7 !important;
+    }
+
+    .pnl-neg {
+      color: #fca5a5 !important;
+    }
+
+    .trades-table-wrap {
+      overflow-x: auto;
+      border: 1px solid #1e293b;
+      border-radius: 10px;
+      background: #0a0c10;
+    }
+
+    .trades-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.78rem;
+    }
+
+    .trades-table th,
+    .trades-table td {
+      padding: 9px 10px;
+      text-align: left;
+      border-bottom: 1px solid #161b26;
+      white-space: nowrap;
+    }
+
+    .trades-table th {
+      color: #64748b;
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      background: #0d0f14;
+    }
+
+    .trades-empty {
+      padding: 18px;
+      text-align: center;
+      color: #64748b;
+      font-size: 0.82rem;
+    }
+
+    @media (max-width: 600px) {
+      .mode-grid,
+      .summary-grid {
+        grid-template-columns: 1fr 1fr;
+      }
+    }
+
     @media (max-width: 480px) {
-      .strategy-grid {
+      .strategy-grid,
+      .mode-grid {
         grid-template-columns: 1fr;
       }
     }
@@ -547,26 +704,50 @@
     <div class="card hidden" id="bot-card">
       <div class="status-row">
         <h2 style="margin-bottom:0">Step 3 — Bot Controls</h2>
-        <span class="badge badge-connected" id="broker-badge">● Broker Connected</span>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <span class="badge badge-disconnected" id="bot-running-badge">⚫ Bot Idle</span>
+          <span class="badge badge-connected" id="broker-badge">● Broker Connected</span>
+        </div>
       </div>
 
       <div class="param-grid" id="param-display">
+        <div class="param-card">
+          <div class="pk">Trading Mode</div>
+          <div class="pv" id="r-trading-mode">BUYER</div>
+        </div>
         <div class="param-card">
           <div class="pk">Strategy</div>
           <div class="pv" id="r-strategy">Strategy One</div>
         </div>
         <div class="param-card">
-          <div class="pk">Index</div>
-          <div class="pv" id="r-index">NIFTY</div>
-        </div>
-        <div class="param-card">
-          <div class="pk">Lots</div>
-          <div class="pv" id="r-lots">1</div>
+          <div class="pk">Index / Lots</div>
+          <div class="pv"><span id="r-index">NIFTY</span> · <span id="r-lots">1</span> Lot</div>
         </div>
         <div class="param-card">
           <div class="pk">SL / Target</div>
           <div class="pv" id="r-sl-tgt">Dynamic</div>
         </div>
+      </div>
+
+      <div class="form-group">
+        <label>Trading Mode</label>
+        <div class="mode-grid">
+          <div class="mode-card active-buyer" id="mode-card-BUYER" onclick="selectTradingMode('BUYER')">
+            <div class="mode-title">
+              <span>📈 Option Buyer</span>
+              <span id="mode-check-BUYER" style="color:#10b981;font-size:.75rem">ACTIVE</span>
+            </div>
+            <div class="mode-desc">Bullish → BUY CE · Bearish → BUY PE<br>SL below entry · Target above entry</div>
+          </div>
+          <div class="mode-card" id="mode-card-SELLER" onclick="selectTradingMode('SELLER')">
+            <div class="mode-title">
+              <span>📉 Option Seller</span>
+              <span id="mode-check-SELLER" style="color:#f59e0b;font-size:.75rem;display:none">ACTIVE</span>
+            </div>
+            <div class="mode-desc">Bullish → SELL PE · Bearish → SELL CE<br>SL above entry · Target below · Margin checked</div>
+          </div>
+        </div>
+        <input type="hidden" id="selected-trading-mode" value="BUYER">
       </div>
 
       <div class="form-group">
@@ -633,6 +814,51 @@
       </div>
       <div id="logs-box"></div>
     </div>
+
+    <!-- STEP 3B: Live Trades & Broker Sync -->
+    <div class="card hidden" id="trades-card">
+      <div class="status-row" style="margin-bottom:12px">
+        <h2 style="margin-bottom:0">Live Positions &amp; Trade History</h2>
+        <button class="btn btn-ghost" style="width:auto;padding:6px 12px;font-size:.78rem" onclick="manualSyncTrades()">↻ Sync with Broker</button>
+      </div>
+
+      <div class="health-bar">
+        <div class="health-pills">
+          <span class="pill" id="sync-pill">Sync: Checking…</span>
+          <span class="pill" id="market-pill">Market: Checking…</span>
+        </div>
+        <span style="color:#64748b;font-size:.74rem" id="last-sync-time">—</span>
+      </div>
+
+      <div class="summary-grid">
+        <div class="param-card">
+          <div class="pk">Open Trades</div>
+          <div class="pv" id="sum-open">0</div>
+        </div>
+        <div class="param-card">
+          <div class="pk">Closed Trades</div>
+          <div class="pv" id="sum-closed">0</div>
+        </div>
+        <div class="param-card">
+          <div class="pk">Unrealized P&amp;L</div>
+          <div class="pv" id="sum-unrealized">₹0.00</div>
+        </div>
+        <div class="param-card">
+          <div class="pk">Realized P&amp;L</div>
+          <div class="pv" id="sum-realized">₹0.00</div>
+        </div>
+      </div>
+
+      <div class="divider"><hr><span>OPEN POSITIONS</span><hr></div>
+      <div class="trades-table-wrap" id="open-trades-wrap">
+        <div class="trades-empty">No open positions</div>
+      </div>
+
+      <div class="divider"><hr><span>TRADE HISTORY</span><hr></div>
+      <div class="trades-table-wrap" id="trade-history-wrap" style="max-height:260px;overflow-y:auto">
+        <div class="trades-empty">No closed trades yet</div>
+      </div>
+    </div>
   </div>
 
   <script>
@@ -650,9 +876,14 @@
       try {
         const res = await fetch(`/bot/status?session_token=${sessionToken}`);
         const data = await res.json();
+        if (data.trading_mode) {
+          selectTradingMode(data.trading_mode, false);
+        }
+        updateBotRunningBadge(Boolean(data.bot_running));
         if (data.status === 'connected') {
           showStep(3);
           fetchBotConfig(); // Load saved config for current index
+          fetchTrades(true);
         } else {
           // Try auto login
           const configRes = await fetch(`/broker-config?session_token=${sessionToken}`);
@@ -675,10 +906,19 @@
       document.getElementById('auth-card').classList.toggle('hidden', n !== 1);
       document.getElementById('broker-step').classList.toggle('hidden', n !== 2);
       document.getElementById('bot-card').classList.toggle('hidden', n !== 3);
+      const tradesCard = document.getElementById('trades-card');
+      if (tradesCard) tradesCard.classList.toggle('hidden', n !== 3);
       [1, 2, 3].forEach(i => {
         const el = document.getElementById(`s${i}`);
         el.className = 'step' + (i < n ? ' done' : (i === n ? ' active' : ''));
       });
+    }
+
+    function updateBotRunningBadge(isRunning) {
+      const badge = document.getElementById('bot-running-badge');
+      if (!badge) return;
+      badge.className = 'badge ' + (isRunning ? 'badge-connected' : 'badge-disconnected');
+      badge.textContent = isRunning ? '🟢 Bot Running' : '⚫ Bot Idle';
     }
 
     // ── Message helper ──────────────────────────────────────────
@@ -867,6 +1107,7 @@
           showStep(3);
           if (pinEl) pinEl.value = '';
           fetchBotConfig();
+          fetchTrades(true);
         } else {
           if (!auto) {
             showMsg('broker-msg', data.error || 'Broker connection failed.', true);
@@ -891,14 +1132,53 @@
     }
 
     // ── Bot Configuration Persistence ────────────────────────
+    async function selectTradingMode(val, shouldSave = true) {
+      const mode = (String(val || 'BUYER').toUpperCase() === 'SELLER') ? 'SELLER' : 'BUYER';
+      document.getElementById('selected-trading-mode').value = mode;
+
+      const buyerCard = document.getElementById('mode-card-BUYER');
+      const sellerCard = document.getElementById('mode-card-SELLER');
+      const buyerCheck = document.getElementById('mode-check-BUYER');
+      const sellerCheck = document.getElementById('mode-check-SELLER');
+
+      if (buyerCard && sellerCard) {
+        buyerCard.classList.toggle('active-buyer', mode === 'BUYER');
+        sellerCard.classList.toggle('active-seller', mode === 'SELLER');
+      }
+      if (buyerCheck && sellerCheck) {
+        buyerCheck.style.display = mode === 'BUYER' ? 'inline' : 'none';
+        sellerCheck.style.display = mode === 'SELLER' ? 'inline' : 'none';
+      }
+
+      const rMode = document.getElementById('r-trading-mode');
+      if (rMode) rMode.textContent = mode;
+
+      if (shouldSave && sessionToken) {
+        try {
+          await fetch('/api/trading-mode', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ session_token: sessionToken, trading_mode: mode })
+          });
+          await saveBotConfig();
+        } catch (e) {
+          console.error('Failed saving trading mode', e);
+        }
+      }
+    }
+
     async function fetchBotConfig() {
       const idx = document.getElementById('index').value;
       try {
         const res = await fetch(`/api/bot-config?session_token=${sessionToken}&index=${idx}`);
         const data = await res.json();
+        if (data.trading_mode) {
+          selectTradingMode(data.trading_mode, false);
+        }
         if (data.status === 'success' && data.config) {
           const cfg = data.config;
           selectStrategy(cfg.strategy_name, false); // false to skip saving during fetch
+          if (cfg.trading_mode) selectTradingMode(cfg.trading_mode, false);
           document.getElementById('mode').value = cfg.mode;
           document.getElementById('sl').value = cfg.sl_points;
           document.getElementById('target').value = cfg.target_points;
@@ -932,6 +1212,7 @@
 
     async function saveBotConfig() {
       const strategy = document.getElementById('selected-strategy').value;
+      const trading_mode = document.getElementById('selected-trading-mode').value || 'BUYER';
       const index = document.getElementById('index').value;
       const mode = document.getElementById('mode').value;
       const sl = parseInt(document.getElementById('sl').value);
@@ -947,6 +1228,7 @@
           body: JSON.stringify({
             session_token: sessionToken,
             strategy,
+            trading_mode,
             index,
             mode,
             sl,
@@ -1015,6 +1297,7 @@
     // ── Bot control ─────────────────────────────────────────────
     async function startBot() {
       const strategy = document.getElementById('selected-strategy').value;
+      const trading_mode = document.getElementById('selected-trading-mode').value || 'BUYER';
       const index = document.getElementById('index').value;
       const mode = document.getElementById('mode').value;
       const lots = parseInt(document.getElementById('lots').value);
@@ -1025,15 +1308,19 @@
       if (strategy === 'strategy_two') stratLabel = 'Strategy Two';
       else if (strategy === 'strategy_three') stratLabel = 'Strategy Three';
 
-      const msg = `Deploy bot?\n\nStrategy: ${stratLabel}\nIndex: ${index}\nLots: ${lots}\nMode: ${mode === 'custom' ? `Custom (SL:${sl} / Target:${target} Premium Pts)` : 'Default'}`;
+      const msg = `Deploy bot?\n\nTrading Mode: ${trading_mode}\nStrategy: ${stratLabel}\nIndex: ${index}\nLots: ${lots}\nMode: ${mode === 'custom' ? `Custom (SL:${sl} / Target:${target} Premium Pts)` : 'Default'}`;
       if (!confirm(msg)) return;
       try {
         const res = await fetch(`/start-bot`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ session_token: sessionToken, strategy, mode, sl, target, index, lots })
+          body: JSON.stringify({ session_token: sessionToken, strategy, trading_mode, mode, sl, target, index, lots })
         });
         const data = await res.json();
         showMsg('bot-msg', data.status || data.error, !data.status);
+        if (data.status) {
+          updateBotRunningBadge(true);
+          fetchTrades(true);
+        }
       } catch (e) { showMsg('bot-msg', 'Failed to start bot', true); }
     }
 
@@ -1045,6 +1332,7 @@
         });
         const data = await res.json();
         showMsg('bot-msg', data.status || data.error, !data.status);
+        if (data.status) updateBotRunningBadge(false);
       } catch (e) { showMsg('bot-msg', 'Failed to stop bot', true); }
     }
 
@@ -1055,6 +1343,160 @@
       showStep(1);
       toggleAuthView(true);
     }
+
+    // ── Live Trades & Broker Sync ───────────────────────────────
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function formatInr(val) {
+      const n = Number(val || 0);
+      const sign = n > 0 ? '+' : (n < 0 ? '-' : '');
+      return `${sign}₹${Math.abs(n).toFixed(2)}`;
+    }
+
+    async function manualSyncTrades() {
+      if (!sessionToken) return;
+      const syncPill = document.getElementById('sync-pill');
+      if (syncPill) {
+        syncPill.className = 'pill pill-warn';
+        syncPill.textContent = 'Sync: Syncing…';
+      }
+      try {
+        await fetch('/api/trades/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ session_token: sessionToken })
+        });
+      } catch (e) {
+        console.error('Manual sync error', e);
+      }
+      await fetchTrades(false);
+    }
+
+    async function fetchTrades(sync = false) {
+      if (!sessionToken) return;
+      const botCard = document.getElementById('bot-card');
+      if (!botCard || botCard.classList.contains('hidden')) return;
+
+      try {
+        const res = await fetch(`/api/trades?session_token=${sessionToken}&sync=${sync ? 'true' : 'false'}`);
+        const data = await res.json();
+        if (data.status !== 'success') return;
+
+        // Sync & Market Health indicators
+        const syncPill = document.getElementById('sync-pill');
+        const marketPill = document.getElementById('market-pill');
+        const lastSyncEl = document.getElementById('last-sync-time');
+        const ss = data.sync_status || {};
+        if (syncPill) {
+          if (ss.healthy) {
+            syncPill.className = 'pill pill-ok';
+            syncPill.textContent = 'Broker Sync: Healthy';
+          } else {
+            syncPill.className = 'pill pill-err';
+            syncPill.textContent = `Broker Sync: ${ss.error || 'Disconnected'}`;
+          }
+        }
+        if (lastSyncEl) {
+          lastSyncEl.textContent = ss.last_synced_at
+            ? `Last synced: ${new Date(ss.last_synced_at).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false })}`
+            : 'Not synced yet';
+        }
+        const selectedIdx = document.getElementById('index')?.value || 'NIFTY';
+        const mh = (data.market_health || {})[selectedIdx] || {};
+        if (marketPill) {
+          const ltpStr = mh.ltp != null ? `${Number(mh.ltp).toFixed(2)}` : '—';
+          marketPill.className = 'pill ' + (mh.fresh ? 'pill-ok' : 'pill-warn');
+          marketPill.textContent = `${selectedIdx}: ${ltpStr} (${mh.fresh ? 'Fresh' : (mh.reason || 'Idle')})`;
+        }
+
+        // Summary KPIs
+        const sum = data.summary || {};
+        document.getElementById('sum-open').textContent = sum.open_count ?? 0;
+        document.getElementById('sum-closed').textContent = sum.closed_count ?? 0;
+
+        const unrealEl = document.getElementById('sum-unrealized');
+        const unrealVal = Number(sum.total_unrealized_pnl || 0);
+        unrealEl.textContent = formatInr(unrealVal);
+        unrealEl.className = 'pv ' + (unrealVal > 0 ? 'pnl-pos' : (unrealVal < 0 ? 'pnl-neg' : ''));
+
+        const realEl = document.getElementById('sum-realized');
+        const realVal = Number(sum.total_realized_pnl || 0);
+        realEl.textContent = formatInr(realVal);
+        realEl.className = 'pv ' + (realVal > 0 ? 'pnl-pos' : (realVal < 0 ? 'pnl-neg' : ''));
+
+        // Open Positions
+        const openWrap = document.getElementById('open-trades-wrap');
+        const openTrades = data.open_trades || [];
+        if (!openTrades.length) {
+          openWrap.innerHTML = '<div class="trades-empty">No open positions</div>';
+        } else {
+          const rows = openTrades.map(t => {
+            const uPnl = Number(t.unrealized_pnl || 0);
+            const rPnl = Number(t.realized_pnl || 0);
+            const uCls = uPnl >= 0 ? 'pnl-pos' : 'pnl-neg';
+            const rCls = rPnl >= 0 ? 'pnl-pos' : 'pnl-neg';
+            const partialInfo = (t.executed_exit_qty > 0)
+              ? `<br><small style="color:#fcd34d">Exited ${t.executed_exit_qty} / ${t.executed_entry_qty}</small>`
+              : '';
+            return `<tr>
+              <td><strong>${escapeHtml(t.symbol)}</strong>${partialInfo}</td>
+              <td><span class="pill ${t.trading_mode === 'SELLER' ? 'pill-warn' : 'pill-ok'}">${escapeHtml(t.trading_mode)} (${escapeHtml(t.entry_side)})</span></td>
+              <td>${t.remaining_qty} / ${t.executed_entry_qty}</td>
+              <td>₹${Number(t.executed_price || 0).toFixed(2)}</td>
+              <td>${t.current_ltp != null ? '₹' + Number(t.current_ltp).toFixed(2) : '—'}</td>
+              <td>₹${Number(t.sl || 0).toFixed(2)} / ₹${Number(t.target || 0).toFixed(2)}</td>
+              <td class="${uCls}">${formatInr(uPnl)}</td>
+              <td class="${rCls}">${t.executed_exit_qty > 0 ? formatInr(rPnl) : '—'}</td>
+            </tr>`;
+          }).join('');
+          openWrap.innerHTML = `<table class="trades-table">
+            <thead><tr>
+              <th>Symbol</th><th>Mode</th><th>Rem / Entry Qty</th><th>Entry</th><th>LTP</th><th>SL / Target</th><th>Unrealized</th><th>Partial Realized</th>
+            </tr></thead>
+            <tbody>${rows}</tbody>
+          </table>`;
+        }
+
+        // Trade History
+        const histWrap = document.getElementById('trade-history-wrap');
+        const history = data.trade_history || [];
+        if (!history.length) {
+          histWrap.innerHTML = '<div class="trades-empty">No closed trades yet</div>';
+        } else {
+          const rows = history.map(t => {
+            const rPnl = Number(t.realized_pnl || 0);
+            const rCls = rPnl >= 0 ? 'pnl-pos' : 'pnl-neg';
+            const dtStr = t.closed_at || t.created_at;
+            const ts = dtStr ? new Date(dtStr).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }) : '—';
+            return `<tr>
+              <td style="color:#94a3b8">${escapeHtml(ts)}</td>
+              <td><strong>${escapeHtml(t.symbol)}</strong></td>
+              <td><span class="pill ${t.trading_mode === 'SELLER' ? 'pill-warn' : 'pill-ok'}">${escapeHtml(t.trading_mode)} (${escapeHtml(t.entry_side)})</span></td>
+              <td>${t.executed_exit_qty} / ${t.executed_entry_qty}</td>
+              <td>₹${Number(t.executed_price || 0).toFixed(2)}</td>
+              <td>${t.exit_price != null ? '₹' + Number(t.exit_price).toFixed(2) : '—'}</td>
+              <td class="${rCls}">${formatInr(rPnl)}</td>
+              <td><span class="pill">${escapeHtml(t.exit_reason || 'CLOSED')}</span></td>
+            </tr>`;
+          }).join('');
+          histWrap.innerHTML = `<table class="trades-table">
+            <thead><tr>
+              <th>Time</th><th>Symbol</th><th>Mode</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Realized P&amp;L</th><th>Reason</th>
+            </tr></thead>
+            <tbody>${rows}</tbody>
+          </table>`;
+        }
+      } catch (e) {
+        console.error('Fetch trades failed', e);
+      }
+    }
+    setInterval(() => fetchTrades(false), 4000);
 
     // ── Live logs ───────────────────────────────────────────────
     let lastLogCount = 0;

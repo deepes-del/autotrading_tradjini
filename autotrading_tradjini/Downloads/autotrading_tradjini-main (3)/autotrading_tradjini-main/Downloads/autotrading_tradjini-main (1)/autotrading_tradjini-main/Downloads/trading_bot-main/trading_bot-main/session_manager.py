@@ -11,16 +11,27 @@ broker_sessions table columns required:
     token_created_at, is_active
 """
 
+import json
+import os
 import threading
 import logging
 import time
-from supabase_client import supabase
+from supabase_client import supabase, supabase_retry, safe_write_row
 
 local_runtime_state: dict = {}
 _lock = threading.Lock()
 
 _last_login_attempt: dict[str, float] = {}
 _rate_lock = threading.Lock()
+
+_auto_login_locks: dict[str, threading.Lock] = {}
+_auto_login_locks_guard = threading.Lock()
+_auto_login_last_result: dict[str, dict] = {}
+AUTO_LOGIN_COOLDOWN_SECONDS = 30
+
+_TRADING_MODE_CACHE: dict[str, str] = {}
+_trading_mode_lock = threading.Lock()
+_TRADING_MODE_FALLBACK_FILE = os.path.join(os.path.dirname(__file__), ".trading_modes_cache.json")
 
 LOGIN_COOLDOWN_SECONDS = 60
 
@@ -206,126 +217,154 @@ def clear_setup(user_id: str) -> None:
             local_runtime_state[user_id]["setup"] = None
 
 
+def _get_auto_login_lock(user_id: str) -> threading.Lock:
+    with _auto_login_locks_guard:
+        if user_id not in _auto_login_locks:
+            _auto_login_locks[user_id] = threading.Lock()
+        return _auto_login_locks[user_id]
+
+
 def attempt_broker_auto_login(user_id: str) -> bool:
     """
     Load credentials from database, perform complete Tradejini login flow,
     save new broker session to DB, and return success status.
     If login fails or credentials missing, disable trading for that user.
+    Protected by a per-user lock and cooldown to prevent concurrent TOTP logins.
     """
     from tradejini_login import login_tradejini
-    
-    try:
-        # Load from broker_configs
-        res = supabase.table("broker_configs").select("*").eq("user_id", user_id).execute()
-        if not res.data:
-            logging.error(
-                f"[AUTO LOGIN FAILED]\n\n"
-                f"User: {user_id}\n\n"
-                f"Reason:\n"
-                f"Broker configuration missing"
-            )
-            _disable_trading(user_id)
-            return False
-            
-        cfg = res.data[0]
-        client_id = cfg.get("client_id")
-        api_key = cfg.get("api_key")
-        totp_secret = cfg.get("totp_secret")
-        trading_pin = cfg.get("trading_pin")
-        
-        # Validation checks
-        missing = []
-        if not client_id:
-            missing.append("client_id")
-        if not api_key:
-            missing.append("api_key")
-        if not totp_secret:
-            missing.append("totp_secret")
-        if not trading_pin:
-            missing.append("trading_pin")
-            
-        if missing:
-            # Let's map technical name to display name for logging
-            name_map = {
-                "client_id": "Client ID",
-                "api_key": "API Key",
-                "totp_secret": "TOTP",
-                "trading_pin": "Trading PIN"
-            }
-            # Log exact format for missing credential
-            logging.error(
-                f"[AUTO LOGIN FAILED]\n\n"
-                f"Missing credential:\n"
-                f"{missing[0]}"
-            )
-            logging.error(
-                f"[AUTO LOGIN FAILED]\n\n"
-                f"User: {user_id}\n\n"
-                f"Reason:\n"
-                f"{name_map[missing[0]]} missing"
-            )
-            _disable_trading(user_id)
-            return False
-            
-        # Log successful load check (values masked)
-        logging.info(
-            f"[AUTO LOGIN]\n\n"
-            f"User: {user_id}\n\n"
-            f"Using stored credentials:\n"
-            f"Client ID ✔\n"
-            f"API Key ✔\n"
-            f"TOTP ✔\n"
-            f"Trading PIN ✔"
-        )
-        
-        # Custom required log message
-        print(f"[AUTO LOGIN]\nUser: {user_id}\nUsing Stored Broker Credentials", flush=True)
-        
-        # Login
-        token, err_msg, is_blocked = login_tradejini(api_key, client_id, trading_pin, totp_secret)
-        
-        if is_blocked:
-            logging.critical(f"[AUTO LOGIN BLOCKED] Account blocked for User: {user_id} | Reason: {err_msg}")
-            _disable_trading(user_id)
-            return False
-            
-        if not token:
-            logging.error(
-                f"[AUTO LOGIN FAILED]\n\n"
-                f"User: {user_id}\n\n"
-                f"Reason:\n"
-                f"{err_msg or 'Unknown login error'}"
-            )
-            _disable_trading(user_id)
-            return False
-            
-        # Invalidate stale cache entry
-        with _session_cache_lock:
-            SESSION_CACHE.pop(user_id, None)
 
-        # Save session
-        normalized_client_id = client_id.strip().upper()
-        create_user_session(user_id, api_key.strip(), normalized_client_id, token)
-        
-        logging.info(
-            f"[SESSION REFRESH SUCCESS]\n\n"
-            f"User: {user_id}\n\n"
-            f"New broker session created"
-        )
-        
-        # Custom required log message
-        print(f"[SESSION REFRESH SUCCESS]\nUser: {user_id}", flush=True)
-        return True
-        
-    except Exception as exc:
-        logging.error(
-            f"[AUTO LOGIN FAILED]\n\n"
-            f"User: {user_id}\n\n"
-            f"Reason:\n"
-            f"{exc}"
-        )
-        _disable_trading(user_id)
-        return False
+    user_lock = _get_auto_login_lock(user_id)
+    with user_lock:
+        now = time.time()
+        last_info = _auto_login_last_result.get(user_id)
+        if last_info:
+            age = now - last_info.get("ts", 0.0)
+            if last_info.get("ok") and age < 15.0:
+                # Another thread just refreshed the token moments ago
+                if get_user_session(user_id) is not None:
+                    return True
+            elif not last_info.get("ok") and age < AUTO_LOGIN_COOLDOWN_SECONDS:
+                logging.warning(
+                    f"[AUTO LOGIN COOLDOWN] Skipping auto-login for {user_id} "
+                    f"(last failure {age:.1f}s ago)"
+                )
+                return False
+
+        try:
+            # Load from broker_configs
+            res = supabase_retry(
+                lambda: supabase.table("broker_configs").select("*").eq("user_id", user_id).execute()
+            )
+            if not res.data:
+                logging.error(
+                    f"[AUTO LOGIN FAILED]\n\n"
+                    f"User: {user_id}\n\n"
+                    f"Reason:\n"
+                    f"Broker configuration missing"
+                )
+                _auto_login_last_result[user_id] = {"ok": False, "ts": time.time()}
+                _disable_trading(user_id)
+                return False
+
+            cfg = res.data[0]
+            client_id = cfg.get("client_id")
+            api_key = cfg.get("api_key")
+            totp_secret = cfg.get("totp_secret")
+            trading_pin = cfg.get("trading_pin")
+
+            # Validation checks
+            missing = []
+            if not client_id:
+                missing.append("client_id")
+            if not api_key:
+                missing.append("api_key")
+            if not totp_secret:
+                missing.append("totp_secret")
+            if not trading_pin:
+                missing.append("trading_pin")
+
+            if missing:
+                name_map = {
+                    "client_id": "Client ID",
+                    "api_key": "API Key",
+                    "totp_secret": "TOTP",
+                    "trading_pin": "Trading PIN"
+                }
+                logging.error(
+                    f"[AUTO LOGIN FAILED]\n\n"
+                    f"Missing credential:\n"
+                    f"{missing[0]}"
+                )
+                logging.error(
+                    f"[AUTO LOGIN FAILED]\n\n"
+                    f"User: {user_id}\n\n"
+                    f"Reason:\n"
+                    f"{name_map[missing[0]]} missing"
+                )
+                _auto_login_last_result[user_id] = {"ok": False, "ts": time.time()}
+                _disable_trading(user_id)
+                return False
+
+            logging.info(
+                f"[AUTO LOGIN]\n\n"
+                f"User: {user_id}\n\n"
+                f"Using stored credentials:\n"
+                f"Client ID ✔\n"
+                f"API Key ✔\n"
+                f"TOTP ✔\n"
+                f"Trading PIN ✔"
+            )
+
+            print(f"[AUTO LOGIN]\nUser: {user_id}\nUsing Stored Broker Credentials", flush=True)
+
+            # Login (single attempt)
+            token, err_msg, is_blocked = login_tradejini(api_key, client_id, trading_pin, totp_secret)
+
+            if is_blocked:
+                logging.critical(f"[AUTO LOGIN BLOCKED] Account blocked for User: {user_id} | Reason: {err_msg}")
+                _auto_login_last_result[user_id] = {"ok": False, "ts": time.time()}
+                _disable_trading(user_id)
+                return False
+
+            if not token:
+                logging.error(
+                    f"[AUTO LOGIN FAILED]\n\n"
+                    f"User: {user_id}\n\n"
+                    f"Reason:\n"
+                    f"{err_msg or 'Unknown login error'}"
+                )
+                _auto_login_last_result[user_id] = {"ok": False, "ts": time.time()}
+                _disable_trading(user_id)
+                return False
+
+            # Invalidate stale cache entry
+            with _session_cache_lock:
+                SESSION_CACHE.pop(user_id, None)
+
+            # Save session
+            normalized_client_id = client_id.strip().upper()
+            create_user_session(user_id, api_key.strip(), normalized_client_id, token)
+            _auto_login_last_result[user_id] = {"ok": True, "ts": time.time()}
+
+            logging.info(
+                f"[SESSION REFRESH SUCCESS]\n\n"
+                f"User: {user_id}\n\n"
+                f"New broker session created"
+            )
+
+            print(f"[SESSION REFRESH SUCCESS]\nUser: {user_id}", flush=True)
+            return True
+
+        except Exception as exc:
+            logging.error(
+                f"[AUTO LOGIN FAILED]\n\n"
+                f"User: {user_id}\n\n"
+                f"Reason:\n"
+                f"{exc}"
+            )
+            _auto_login_last_result[user_id] = {"ok": False, "ts": time.time()}
+            _disable_trading(user_id)
+            return False
 
 
 def _disable_trading(user_id: str):
@@ -415,4 +454,111 @@ def _user_status_sync_loop():
         except Exception as e:
             logging.error(f"[USER_STATUS_SYNC] Error in user status sync: {e}")
         time.sleep(20)
+
+
+# ── Per-User Trading Mode (BUYER / SELLER) Persistence ──────────────────────
+
+def normalize_trading_mode(mode: str | None) -> str:
+    val = str(mode or "BUYER").strip().upper()
+    return "SELLER" if val == "SELLER" else "BUYER"
+
+
+def _read_trading_mode_fallback(user_id: str) -> str | None:
+    try:
+        if os.path.exists(_TRADING_MODE_FALLBACK_FILE):
+            with open(_TRADING_MODE_FALLBACK_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict) and user_id in data:
+                    return normalize_trading_mode(data[user_id])
+    except Exception:
+        pass
+    return None
+
+
+def _write_trading_mode_fallback(user_id: str, mode: str) -> None:
+    try:
+        data = {}
+        if os.path.exists(_TRADING_MODE_FALLBACK_FILE):
+            with open(_TRADING_MODE_FALLBACK_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+        data[user_id] = mode
+        with open(_TRADING_MODE_FALLBACK_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    except Exception as exc:
+        logging.warning(f"[TRADING_MODE] Fallback file write failed: {exc}")
+
+
+def get_user_trading_mode(user_id: str) -> str:
+    """
+    Fetch user's persisted trading mode ('BUYER' or 'SELLER').
+    Reads from Supabase `users` / `bot_configs` and falls back safely.
+    """
+    if not user_id:
+        return "BUYER"
+
+    with _trading_mode_lock:
+        if user_id in _TRADING_MODE_CACHE:
+            return _TRADING_MODE_CACHE[user_id]
+
+    mode = None
+    try:
+        res = supabase_retry(
+            lambda: supabase.table("users").select("*").eq("user_id", user_id).limit(1).execute()
+        )
+        if res and res.data and "trading_mode" in res.data[0] and res.data[0].get("trading_mode"):
+            mode = normalize_trading_mode(res.data[0]["trading_mode"])
+    except Exception as exc:
+        logging.warning(f"[TRADING_MODE] Error reading users.trading_mode for {user_id}: {exc}")
+
+    if mode is None:
+        try:
+            res_cfg = supabase_retry(
+                lambda: supabase.table("bot_configs").select("*").eq("user_id", user_id).limit(1).execute()
+            )
+            if res_cfg and res_cfg.data and "trading_mode" in res_cfg.data[0] and res_cfg.data[0].get("trading_mode"):
+                mode = normalize_trading_mode(res_cfg.data[0]["trading_mode"])
+        except Exception:
+            pass
+
+    if mode is None:
+        mode = _read_trading_mode_fallback(user_id) or "BUYER"
+
+    with _trading_mode_lock:
+        _TRADING_MODE_CACHE[user_id] = mode
+    return mode
+
+
+def set_user_trading_mode(user_id: str, trading_mode: str) -> str:
+    """
+    Persist user's trading mode ('BUYER' or 'SELLER') across Supabase and local cache.
+    """
+    mode = normalize_trading_mode(trading_mode)
+    with _trading_mode_lock:
+        _TRADING_MODE_CACHE[user_id] = mode
+
+    _write_trading_mode_fallback(user_id, mode)
+
+    try:
+        safe_write_row(
+            "users",
+            lambda p: supabase.table("users").update(p).eq("user_id", user_id).execute() if p else None,
+            {"trading_mode": mode},
+        )
+    except Exception as exc:
+        logging.warning(f"[TRADING_MODE] Failed updating users.trading_mode for {user_id}: {exc}")
+
+    try:
+        safe_write_row(
+            "bot_configs",
+            lambda p: supabase.table("bot_configs").update(p).eq("user_id", user_id).execute() if p else None,
+            {"trading_mode": mode},
+        )
+    except Exception as exc:
+        logging.warning(f"[TRADING_MODE] Failed updating bot_configs.trading_mode for {user_id}: {exc}")
+
+    logging.info(f"[TRADING_MODE] Saved trading_mode={mode} for user={user_id}")
+    return mode
+
 

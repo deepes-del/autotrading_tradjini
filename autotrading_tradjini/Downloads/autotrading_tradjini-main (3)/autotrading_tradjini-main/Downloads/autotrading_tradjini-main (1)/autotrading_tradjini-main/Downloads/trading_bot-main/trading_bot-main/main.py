@@ -22,9 +22,12 @@ from session_manager import (
     has_session,
     set_setup,
     get_setup,
-    clear_setup
+    clear_setup,
+    get_user_trading_mode,
+    normalize_trading_mode,
 )
 from error_logger import log_error
+import broker_sync
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(message)s')
 
@@ -71,25 +74,38 @@ def store_strategy_trade(
     sl: float,
     target: float,
     side: str = "BUY",
+    strategy_name: str | None = None,
+    trading_mode: str = "BUYER",
+    option_type: str | None = None,
+    exchange: str = "NFO",
+    index_name: str | None = None,
 ) -> str | None:
     """
     Insert a strategy signal into Supabase.
     Returns the generated strategy_trade_id or None on failure.
     """
     try:
-        from supabase_client import supabase, supabase_retry
-        res = supabase_retry(
-            lambda: supabase.table("strategy_trades").insert({
-                "user_id":     user_id,
-                "symbol":      symbol,
-                "side":        side,
-                "qty":         qty,
-                "entry_price": round(float(entry_price), 2),
-                "sl":          round(float(sl), 2),
-                "target":      round(float(target), 2),
-            }).execute()
+        from supabase_client import supabase, safe_write_row
+        payload = {
+            "user_id": user_id,
+            "symbol": symbol,
+            "side": str(side).upper(),
+            "qty": int(qty),
+            "entry_price": round(float(entry_price), 2),
+            "sl": round(float(sl), 2),
+            "target": round(float(target), 2),
+            "strategy_name": strategy_name,
+            "trading_mode": normalize_trading_mode(trading_mode),
+            "option_type": option_type,
+            "exchange": exchange,
+            "index_name": index_name,
+        }
+        res = safe_write_row(
+            "strategy_trades",
+            lambda p: supabase.table("strategy_trades").insert(p).execute(),
+            payload,
         )
-        logging.info(f"[STRATEGY STORED] user={user_id} sym={symbol}")
+        logging.info(f"[STRATEGY STORED] user={user_id} sym={symbol} mode={trading_mode}")
         if res and res.data and len(res.data) > 0:
             return res.data[0]["id"]
     except Exception as exc:
@@ -108,50 +124,195 @@ def store_broker_trade(
     target: float,
     broker_order_id: str,
     side: str = "BUY",
-) -> None:
+    sym_id: str | None = None,
+    exchange: str = "NFO",
+    option_type: str | None = None,
+    index_name: str | None = None,
+    strategy_name: str | None = None,
+    trading_mode: str = "BUYER",
+    executed_entry_qty: int | None = None,
+    sl_order_id: str | None = None,
+    broker_trade_id: str | None = None,
+    broker_trade_ids: list[str] | None = None,
+    signal_direction: str | None = None,
+) -> str | None:
     """
-    Insert a confirmed (broker-acknowledged and executed) trade into Supabase.
-    Called ONLY after place_buy_order() returns success AND order status is COMPLETE.
+    Idempotently insert a confirmed (broker-acknowledged and executed) trade into Supabase.
+    Never creates duplicate records for the same (user_id, broker_order_id).
+    Returns the broker_trades row ID.
     """
     try:
-        from supabase_client import supabase, supabase_retry
-        supabase_retry(
-            lambda: supabase.table("broker_trades").insert({
-                "user_id":           user_id,
-                "strategy_trade_id": strategy_trade_id,
-                "symbol":            symbol,
-                "side":              side,
-                "qty":               qty,
-                "executed_price":    round(float(executed_price), 2),
-                "sl":                round(float(sl), 2),
-                "target":            round(float(target), 2),
-                "status":            "OPEN",
-                "broker_order_id":   broker_order_id,
-            }).execute()
+        from supabase_client import supabase, supabase_retry, safe_write_row
+        # Idempotency check
+        existing = supabase_retry(
+            lambda: supabase.table("broker_trades")
+            .select("id")
+            .eq("user_id", user_id)
+            .eq("broker_order_id", str(broker_order_id))
+            .limit(1)
+            .execute()
         )
-        logging.info(f"[BROKER TRADE STORED] user={user_id} sym={symbol} order={broker_order_id}")
+        if existing and existing.data:
+            logging.info(f"[BROKER TRADE IDEMPOTENT] Already stored order={broker_order_id} for user={user_id}")
+            return existing.data[0]["id"]
+
+        mode_norm = normalize_trading_mode(trading_mode)
+        entry_side_norm = str(side).upper()
+        exit_side_norm = "BUY" if entry_side_norm == "SELL" else "SELL"
+        exec_qty = int(executed_entry_qty if executed_entry_qty is not None else qty)
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+        payload = {
+            "user_id": user_id,
+            "strategy_trade_id": strategy_trade_id,
+            "symbol": symbol,
+            "sym_id": sym_id,
+            "exchange": exchange,
+            "option_type": option_type,
+            "index_name": index_name,
+            "strategy_name": strategy_name,
+            "trading_mode": mode_norm,
+            "side": entry_side_norm,
+            "entry_side": entry_side_norm,
+            "exit_side": exit_side_norm,
+            "qty": int(qty),
+            "executed_entry_qty": exec_qty,
+            "executed_exit_qty": 0,
+            "remaining_qty": exec_qty,
+            "executed_price": round(float(executed_price), 2),
+            "sl": round(float(sl), 2),
+            "target": round(float(target), 2),
+            "realized_pnl": 0.0,
+            "unrealized_pnl": 0.0,
+            "status": "OPEN",
+            "signal_direction": str(signal_direction).upper() if signal_direction else None,
+            "broker_order_id": str(broker_order_id),
+            "broker_trade_id": broker_trade_id,
+            "broker_trade_ids": broker_trade_ids or [],
+            "sl_order_id": sl_order_id,
+            "entry_timestamp": now_iso,
+            "last_synced_at": now_iso,
+        }
+        res = safe_write_row(
+            "broker_trades",
+            lambda p: supabase.table("broker_trades").insert(p).execute(),
+            payload,
+        )
+        logging.info(f"[BROKER TRADE STORED] user={user_id} sym={symbol} side={entry_side_norm} order={broker_order_id}")
+        if res and res.data:
+            return res.data[0]["id"]
     except Exception as exc:
         logging.error(f"[BROKER TRADE STORE FAIL] user={user_id}: {exc}")
         log_error(user_id, "BROKER_TRADE_STORE_FAILED", str(exc), severity="ERROR")
+    return None
+
+
+def update_broker_trade_sl_order(user_id: str, trade_id: str | None, broker_order_id: str, sl_order_id: str) -> None:
+    try:
+        from supabase_client import supabase, safe_write_row
+        if trade_id:
+            safe_write_row(
+                "broker_trades",
+                lambda p: supabase.table("broker_trades").update(p).eq("id", trade_id).eq("user_id", user_id).execute(),
+                {"sl_order_id": str(sl_order_id)},
+            )
+        else:
+            safe_write_row(
+                "broker_trades",
+                lambda p: supabase.table("broker_trades").update(p).eq("broker_order_id", str(broker_order_id)).eq("user_id", user_id).execute(),
+                {"sl_order_id": str(sl_order_id)},
+            )
+    except Exception as exc:
+        logging.warning(f"[BROKER TRADE SL UPDATE FAIL] user={user_id}: {exc}")
 
 
 def close_broker_trade(
     user_id: str,
     exit_price: float,
     reason: str = "CLOSED",
+    trade_id: str | None = None,
+    broker_order_id: str | None = None,
+    executed_exit_qty: int | None = None,
+    exit_order_id: str | None = None,
+    broker_trade_ids: list[str] | None = None,
+    entry_price: float | None = None,
+    trading_mode: str = "BUYER",
+    entry_side: str = "BUY",
 ) -> None:
     """
-    Mark a trade CLOSED in Supabase with the exit price and timestamp.
+    Mark a specific trade CLOSED in Supabase with actual executed exit price, P&L, and timestamp.
     """
     try:
-        from supabase_client import supabase, supabase_retry
-        supabase_retry(
-            lambda: supabase.table("broker_trades").update({
+        from supabase_client import supabase, supabase_retry, safe_write_row
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+        # Fetch existing row so we preserve any already-closed partial exit totals
+        q = supabase.table("broker_trades").select("*").eq("user_id", user_id)
+        if trade_id:
+            q = q.eq("id", trade_id)
+        elif broker_order_id:
+            q = q.eq("broker_order_id", str(broker_order_id))
+        else:
+            q = q.eq("status", "OPEN")
+        existing_res = supabase_retry(lambda: q.execute())
+        rows = existing_res.data or []
+        if not rows:
+            logging.warning(f"[BROKER TRADE CLOSE] No matching open row for user={user_id}")
+            return
+
+        for row in rows:
+            row_id = row["id"]
+            row_entry_price = float(entry_price if entry_price is not None else (row.get("executed_price") or 0.0))
+            row_mode = normalize_trading_mode(row.get("trading_mode") or trading_mode)
+            row_side = str(row.get("entry_side") or row.get("side") or entry_side).upper()
+            row_entry_qty = int(row.get("executed_entry_qty") or row.get("qty") or 0)
+            prev_exit_qty = int(row.get("executed_exit_qty") or 0)
+            total_exit_qty = row_entry_qty if executed_exit_qty is None else min(row_entry_qty, prev_exit_qty + int(executed_exit_qty))
+
+            # If partial exits happened earlier at a different price, compute blended exit or current realized
+            prev_realized = float(row.get("realized_pnl") or 0.0)
+            delta_qty = max(0, total_exit_qty - prev_exit_qty) if executed_exit_qty is not None else row_entry_qty
+            is_seller = (row_mode == "SELLER") or (row_side == "SELL")
+            if executed_exit_qty is not None and prev_exit_qty > 0:
+                delta_pnl = ((row_entry_price - float(exit_price)) if is_seller else (float(exit_price) - row_entry_price)) * delta_qty
+                realized_pnl = round(prev_realized + delta_pnl, 2)
+            else:
+                realized_pnl = round(
+                    ((row_entry_price - float(exit_price)) if is_seller else (float(exit_price) - row_entry_price)) * total_exit_qty,
+                    2,
+                )
+
+            existing_exit_ids = list(row.get("exit_order_ids") or [])
+            if exit_order_id and str(exit_order_id) not in existing_exit_ids:
+                existing_exit_ids.append(str(exit_order_id))
+
+            existing_tids = list(row.get("broker_trade_ids") or [])
+            for tid in (broker_trade_ids or []):
+                if str(tid) not in existing_tids:
+                    existing_tids.append(str(tid))
+
+            update_payload = {
                 "exit_price": round(float(exit_price), 2),
-                "status":     "CLOSED",
-                "closed_at":  datetime.datetime.utcnow().isoformat(),
-            }).eq("user_id", user_id).eq("status", "OPEN").execute()
-        )
+                "status": "CLOSED",
+                "exit_reason": reason,
+                "executed_exit_qty": total_exit_qty,
+                "remaining_qty": 0,
+                "realized_pnl": realized_pnl,
+                "unrealized_pnl": 0.0,
+                "closed_at": now_iso,
+                "last_synced_at": now_iso,
+                "exit_order_ids": existing_exit_ids,
+                "broker_trade_ids": existing_tids,
+            }
+            if existing_tids:
+                update_payload["broker_trade_id"] = existing_tids[-1]
+
+            safe_write_row(
+                "broker_trades",
+                lambda p, rid=row_id: supabase.table("broker_trades").update(p).eq("id", rid).eq("user_id", user_id).execute(),
+                update_payload,
+            )
+
         logging.info(
             f"[BROKER TRADE CLOSED] user={user_id} "
             f"exit={exit_price} reason={reason}"
@@ -163,29 +324,44 @@ def close_broker_trade(
 
 # ── Public API ───────────────────────────────────────────────
 
-def start_bot(user_id: str, user_config: dict) -> bool:
+def start_bot(user_id: str, user_config: dict, recovered_active_trade: dict | None = None) -> bool:
     """
     Launch an independent bot thread for user_id.
     Returns False if a bot is already running for that user.
     """
     print(f"[START] Bot triggered for user: {user_id}")
-    # Ensure Central Market Data Engine is running
+    # Ensure Central Market Data Engine and Broker Sync Engine are running
     data_fetcher.start_market_data_engine()
+    broker_sync.start_broker_sync_engine()
+
     with bot_lock:
         if user_id in running_bots:
             print(f"[BLOCKED] Bot already running for {user_id}")
             return False
 
-        user_logs[user_id] = []
+        if recovered_active_trade is None:
+            user_logs[user_id] = []
+        elif user_id not in user_logs:
+            user_logs[user_id] = []
+
         user_config["is_running"] = True
         user_config["stop_requested"] = False
+        user_config["trading_mode"] = normalize_trading_mode(
+            user_config.get("trading_mode") or get_user_trading_mode(user_id)
+        )
+        if recovered_active_trade is not None:
+            user_config["recovered_active_trade"] = recovered_active_trade
 
         thread = threading.Thread(
-            target=_run_bot_wrapper, args=(user_config,), daemon=True
+            target=_run_bot_wrapper, args=(user_config,), daemon=True, name=f"bot-{user_id}"
         )
         thread.start()
 
-        running_bots[user_id] = {"thread": thread, "config": user_config}
+        running_bots[user_id] = {
+            "thread": thread,
+            "config": user_config,
+            "active_trade": recovered_active_trade,
+        }
     return True
 
 
@@ -213,17 +389,473 @@ def _run_bot_wrapper(user_config: dict) -> None:
         print(f"[BOT] Thread exited for user: {user_id}")
 
 
+def resolve_option_for_mode(
+    user_id: str,
+    signal: dict,
+    index_name: str,
+    trading_mode: str,
+) -> tuple[str | None, str | None, float | None, str, str]:
+    """
+    Resolve the option contract based on trading_mode (BUYER vs SELLER).
+
+    Buyer Mode:
+      - Bullish ('CE') -> BUY ATM CE
+      - Bearish ('PE') -> BUY ATM PE
+    Seller Mode:
+      - Bullish ('CE') -> SELL ATM PE
+      - Bearish ('PE') -> SELL ATM CE
+
+    Returns (opt_tok, opt_sym, option_ltp, target_opt_type, signal_direction).
+    """
+    mode = normalize_trading_mode(trading_mode)
+    signal_direction = str(signal.get("signal_type") or signal.get("direction") or "PE").upper()
+    if signal_direction not in ("CE", "PE"):
+        signal_direction = "PE"
+
+    if mode == "SELLER":
+        target_opt_type = "PE" if signal_direction == "CE" else "CE"
+    else:
+        target_opt_type = signal_direction
+
+    options_map = signal.get("options") or {}
+    if target_opt_type in options_map and options_map[target_opt_type].get("opt_tok"):
+        opt_info = options_map[target_opt_type]
+        opt_tok = opt_info.get("opt_tok")
+        opt_sym = opt_info.get("opt_sym")
+        option_ltp = opt_info.get("option_ltp")
+        if option_ltp is not None:
+            return opt_tok, opt_sym, float(option_ltp), target_opt_type, signal_direction
+
+    # Fallback: preserve existing Buyer primary fields if target matches signal_direction
+    if target_opt_type == signal_direction and signal.get("opt_tok") and signal.get("option_ltp") is not None:
+        return (
+            signal.get("opt_tok"),
+            signal.get("opt_sym"),
+            float(signal.get("option_ltp")),
+            target_opt_type,
+            signal_direction,
+        )
+
+    index_ltp = signal.get("entry_price") or data_fetcher.MARKET_LTP_CACHE.get(index_name)
+    if index_ltp is None:
+        return None, None, None, target_opt_type, signal_direction
+
+    opt_tok, opt_sym, option_ltp = order_manager.select_atm_option(
+        user_id=user_id,
+        index_ltp=float(index_ltp),
+        index_name=index_name,
+        option_type=target_opt_type,
+    )
+    return opt_tok, opt_sym, option_ltp, target_opt_type, signal_direction
+
+
+def calculate_option_sl_target(
+    trading_mode: str,
+    user_strategy: str,
+    user_mode: str,
+    user_sl: int,
+    user_target: int,
+    executed_price: float,
+    setup: dict | None = None,
+) -> tuple[float, float, float, float]:
+    """
+    Calculate premium-based SL and Target prices for BUYER vs SELLER mode.
+    Returns (opt_sl_price, opt_target_price, opt_sl_pts, opt_tgt_pts).
+    """
+    mode = normalize_trading_mode(trading_mode)
+
+    if user_mode == "custom":
+        opt_sl_pts = float(user_sl)
+        opt_tgt_pts = float(user_target)
+    else:
+        if user_strategy == "strategy_two" and setup:
+            candle_size_val = float(setup.get("candle_size", setup["high"] - setup["low"]))
+            opt_sl_pts = min(candle_size_val, 20.0)
+            opt_tgt_pts = opt_sl_pts * 2.0
+        else:
+            opt_sl_pts = 20.0
+            opt_tgt_pts = 40.0
+
+    if mode == "SELLER":
+        # Option seller loses when premium rises and profits when premium falls
+        opt_sl_price = round(executed_price + opt_sl_pts, 2)
+        opt_target_price = round(max(0.05, executed_price - opt_tgt_pts), 2)
+    else:
+        # Preserve existing Buyer calculations identically
+        opt_sl_price = round(executed_price - opt_sl_pts, 2)
+        opt_target_price = round(executed_price + opt_tgt_pts, 2)
+
+    return opt_sl_price, opt_target_price, opt_sl_pts, opt_tgt_pts
+
+
+def _has_open_position_at_broker(user_id: str, opt_tok: str, opt_sym: str) -> tuple[bool, str | None]:
+    """Check Supabase and broker positions to prevent duplicate open positions."""
+    try:
+        from supabase_client import supabase, supabase_retry
+        db_open = supabase_retry(
+            lambda: supabase.table("broker_trades")
+            .select("id, symbol")
+            .eq("user_id", user_id)
+            .eq("status", "OPEN")
+            .limit(1)
+            .execute()
+        )
+        if db_open and db_open.data:
+            return True, f"Existing OPEN trade in database ({db_open.data[0].get('symbol')})"
+    except Exception as exc:
+        logging.warning(f"[PRE-ENTRY CHECK] DB check warning for {user_id}: {exc}")
+
+    pos_res = order_manager.get_broker_positions(user_id)
+    if pos_res["ok"]:
+        for pos in pos_res["positions"]:
+            pos_id = str(pos.get("symId") or "")
+            pos_sym = str(pos.get("trdSym") or pos.get("tradSymbol") or pos.get("symbol") or "").upper()
+            net_qty = int(float(pos.get("netQty") or pos.get("netqty") or 0))
+            if net_qty != 0 and ((opt_tok and pos_id == str(opt_tok)) or (opt_sym and pos_sym == opt_sym.upper())):
+                return True, f"Existing non-zero broker position for {opt_sym} (netQty={net_qty})"
+    return False, None
+
+
+def _execute_entry_trade(
+    user_id: str,
+    user_index: str,
+    user_strategy: str,
+    user_mode: str,
+    trading_mode: str,
+    user_sl: int,
+    user_target: int,
+    trade_qty: int,
+    opt_tok: str,
+    opt_sym: str,
+    option_ltp: float,
+    target_opt_type: str,
+    signal_direction: str,
+    strat_entry_price: float,
+    strat_sl_price: float,
+    strat_target_price: float,
+    setup: dict | None = None,
+    place_broker_sl: bool = True,
+) -> dict | None:
+    """
+    Validate and execute an entry order (BUY in Buyer mode, SELL in Seller mode).
+    Handles market-data freshness, qty validation, Seller margin check, partial fills,
+    broker SL placement, and idempotent Supabase storage.
+    """
+    mode = normalize_trading_mode(trading_mode)
+    entry_side = "SELL" if mode == "SELLER" else "BUY"
+    exit_side = "BUY" if mode == "SELLER" else "SELL"
+
+    # 1. Stale market-data guard
+    fresh, fresh_reason = data_fetcher.is_market_data_fresh(user_index)
+    if not fresh:
+        add_log(user_id, f"⚠️ Entry blocked — stale market data: {fresh_reason}")
+        logging.warning(f"[ENTRY BLOCKED STALE] user={user_id} {fresh_reason}")
+        return None
+
+    # 2. Quantity validation
+    qty_ok, valid_qty, qty_err = order_manager.validate_order_quantity(user_index, trade_qty, opt_tok)
+    if not qty_ok:
+        add_log(user_id, f"❌ Quantity validation failed: {qty_err}")
+        log_error(user_id, "QTY_VALIDATION_FAILED", qty_err, severity="ERROR")
+        return None
+
+    # 3. Duplicate position guard
+    dup_open, dup_reason = _has_open_position_at_broker(user_id, opt_tok, opt_sym)
+    if dup_open:
+        add_log(user_id, f"⚠️ Entry skipped to prevent duplicate trade: {dup_reason}")
+        logging.warning(f"[ENTRY BLOCKED DUPLICATE] user={user_id} {dup_reason}")
+        return None
+
+    # 4. Seller Margin & Available-Funds validation
+    if mode == "SELLER":
+        add_log(user_id, f"🔍 Validating Seller margin for SELL {opt_sym} qty={valid_qty}...")
+        margin_res = order_manager.check_order_margin(
+            user_id=user_id,
+            sym_id=opt_tok,
+            qty=valid_qty,
+            side="sell",
+            order_type="market",
+            product="intraday",
+        )
+        if not margin_res.get("sufficient"):
+            reason = margin_res.get("reason") or "Insufficient margin for Seller order"
+            add_log(user_id, f"🚫 Seller order blocked — {reason}")
+            log_error(user_id, "MARGIN_INSUFFICIENT", reason, raw=margin_res.get("raw"), severity="ERROR")
+            return None
+        if margin_res.get("required_margin") is not None:
+            add_log(
+                user_id,
+                f"✅ Margin verified: Required ₹{margin_res['required_margin']:.2f} | "
+                f"Available ₹{(margin_res.get('available_margin') or 0.0):.2f}",
+            )
+
+    # 5. Store Strategy Signal
+    strat_id = store_strategy_trade(
+        user_id=user_id,
+        symbol=opt_sym,
+        qty=valid_qty,
+        entry_price=strat_entry_price,
+        sl=strat_sl_price,
+        target=strat_target_price,
+        side=entry_side,
+        strategy_name=user_strategy,
+        trading_mode=mode,
+        option_type=target_opt_type,
+        exchange="NFO",
+        index_name=user_index,
+    )
+
+    # 6. Place Entry Order under per-user sync lock to prevent sync race mid-entry
+    sync_lock = broker_sync._get_user_sync_lock(user_id)
+    with sync_lock:
+        if mode == "SELLER":
+            entry_res = order_manager.place_sell_entry_order(user_id, opt_tok, opt_sym, valid_qty)
+        else:
+            entry_res = order_manager.place_buy_order(user_id, opt_tok, opt_sym, valid_qty)
+
+        if not entry_res.get("success"):
+            err_msg = entry_res.get("message", "Unknown broker error")
+            err_type = "ORDER_UNCERTAIN" if entry_res.get("uncertain") else "ORDER_FAILED"
+            add_log(user_id, f"❌ {entry_side} order failed: {err_msg}")
+            logging.error(f"[{entry_side} FAIL] user={user_id} | msg={err_msg} | raw={entry_res.get('raw')}")
+            log_error(user_id, err_type, err_msg, raw=entry_res.get("raw"), severity="ERROR")
+            return None
+
+        entry_order_id = entry_res["order_id"]
+        exec_info = order_manager.wait_and_get_order_execution(
+            user_id=user_id,
+            order_id=entry_order_id,
+            fallback_price=option_ltp,
+        )
+
+        if exec_info["is_rejected"] or exec_info["filled_qty"] <= 0:
+            msg = f"Order {entry_order_id} not executed. Status: {exec_info['status']}"
+            add_log(user_id, f"❌ {msg}")
+            logging.error(f"[{entry_side} NOT FILLED] user={user_id} | {msg}")
+            log_error(user_id, "ORDER_NOT_FILLED", msg, raw=exec_info.get("order"), severity="ERROR")
+            return None
+
+        actual_qty = int(exec_info["filled_qty"])
+        if exec_info["is_partial"]:
+            add_log(
+                user_id,
+                f"⚠️ Partial entry fill for {opt_sym}: filled {actual_qty}/{valid_qty}. Cancelling pending remainder...",
+            )
+            order_manager.cancel_order(user_id, entry_order_id)
+
+        executed_price = float(exec_info["avg_price"] or option_ltp)
+        add_log(user_id, f"✅ {entry_side} executed ({mode}) at ₹{executed_price:.2f} | Qty: {actual_qty} | Order: {entry_order_id}")
+
+        if place_broker_sl:
+            opt_sl_price, opt_target_price, opt_sl_pts, opt_tgt_pts = calculate_option_sl_target(
+                trading_mode=mode,
+                user_strategy=user_strategy,
+                user_mode=user_mode,
+                user_sl=user_sl,
+                user_target=user_target,
+                executed_price=executed_price,
+                setup=setup,
+            )
+            if user_strategy == "strategy_two" and user_mode != "custom" and setup:
+                candle_size_val = setup.get("candle_size", setup["high"] - setup["low"])
+                add_log(user_id, f"Strategy Two Setup Candle Size: {candle_size_val:.2f}")
+                add_log(user_id, f"Strategy Two SL Points: {opt_sl_pts:.2f}")
+            add_log(user_id, f"💰 Premium SL: {opt_sl_price} | Target: {opt_target_price} ({mode})")
+        else:
+            opt_sl_price = strat_sl_price
+            opt_target_price = strat_target_price
+
+        trade_ids = exec_info.get("trade_ids") or []
+        db_trade_id = store_broker_trade(
+            user_id=user_id,
+            strategy_trade_id=strat_id,
+            symbol=opt_sym,
+            qty=valid_qty,
+            executed_price=executed_price,
+            sl=opt_sl_price,
+            target=opt_target_price,
+            broker_order_id=entry_order_id,
+            side=entry_side,
+            sym_id=opt_tok,
+            exchange="NFO",
+            option_type=target_opt_type,
+            index_name=user_index,
+            strategy_name=user_strategy,
+            trading_mode=mode,
+            executed_entry_qty=actual_qty,
+            broker_trade_id=trade_ids[-1] if trade_ids else None,
+            broker_trade_ids=trade_ids,
+            signal_direction=signal_direction,
+        )
+
+        sl_order_id = "UNKNOWN"
+        if place_broker_sl:
+            add_log(user_id, f"📤 Placing {exit_side} Stoploss order at broker for ₹{opt_sl_price:.2f} (qty={actual_qty})...")
+            sl_res = order_manager.place_sl_order(
+                user_id, opt_tok, opt_sym, actual_qty, opt_sl_price, side=exit_side.lower()
+            )
+            if sl_res.get("success") and sl_res.get("order_id"):
+                sl_order_id = sl_res["order_id"]
+                add_log(user_id, f"✅ Stoploss order placed at broker | Order ID: {sl_order_id}")
+                update_broker_trade_sl_order(user_id, db_trade_id, entry_order_id, sl_order_id)
+            else:
+                add_log(user_id, f"⚠️ Failed to place SL at broker! Error: {sl_res.get('message')} — BOT WILL MONITOR AS BACKUP")
+
+        return {
+            "db_trade_id": db_trade_id,
+            "opt_tok": opt_tok,
+            "opt_sym": opt_sym,
+            "trade_qty": actual_qty,
+            "original_qty": valid_qty,
+            "entry_price": executed_price,
+            "option_sl": opt_sl_price,
+            "option_target": opt_target_price,
+            "buy_order_id": entry_order_id,
+            "sl_order_id": sl_order_id,
+            "trading_mode": mode,
+            "entry_side": entry_side,
+            "exit_side": exit_side,
+            "opt_type": target_opt_type,
+            "signal_direction": signal_direction,
+            "strategy_name": user_strategy,
+        }
+
+
+def _execute_exit_trade(
+    user_id: str,
+    active_trade: dict,
+    reason: str,
+    fallback_ltp: float | None = None,
+) -> bool | str:
+    """
+    Safely exit an open position (SELL for Buyer, BUY for Seller).
+    - Checks live broker position first so already-exited or partially-exited positions
+      are never over-exited or flipped.
+    - Cancels pending protective SL order.
+    - Uses actual broker execution fill price to close in Supabase.
+    - Returns True ONLY if position is confirmed closed or exited; False if exit failed.
+    """
+    opt_tok = active_trade["opt_tok"]
+    opt_sym = active_trade["opt_sym"]
+    trading_mode = normalize_trading_mode(active_trade.get("trading_mode") or "BUYER")
+    entry_side = str(active_trade.get("entry_side") or ("SELL" if trading_mode == "SELLER" else "BUY")).upper()
+    exit_side = str(active_trade.get("exit_side") or ("BUY" if entry_side == "SELL" else "SELL")).upper()
+    requested_qty = int(active_trade.get("trade_qty") or 0)
+
+    sync_lock = broker_sync._get_user_sync_lock(user_id)
+    with sync_lock:
+        # 1. Verify actual broker open qty before placing exit order
+        pos_res = order_manager.get_broker_positions(user_id)
+        exit_qty = requested_qty
+        if pos_res["ok"]:
+            pos = broker_sync._match_position(pos_res["positions"], opt_sym, opt_tok)
+            net_qty = broker_sync._safe_int(
+                (pos.get("netQty") if pos.get("netQty") is not None else pos.get("netqty")) if pos else 0,
+                0,
+            )
+            actual_open = max(0, net_qty) if entry_side == "BUY" else max(0, -net_qty)
+            if actual_open == 0:
+                add_log(user_id, f"ℹ️ Position {opt_sym} is already 0 at broker. Syncing closure...")
+                # Unlock and reconcile via broker_sync helper logic
+                # We are already holding sync_lock, so avoid deadlock by letting caller or post-exit reconcile
+                if active_trade.get("sl_order_id") and active_trade["sl_order_id"] != "UNKNOWN":
+                    if order_manager.is_sl_order_active(user_id, active_trade["sl_order_id"]):
+                        order_manager.cancel_order(user_id, active_trade["sl_order_id"])
+                return "ALREADY_CLOSED"
+            exit_qty = min(requested_qty, actual_open) if requested_qty > 0 else actual_open
+
+        if exit_qty <= 0:
+            return "ALREADY_CLOSED"
+
+        # 2. Cancel protective SL order first
+        sl_order_id = active_trade.get("sl_order_id")
+        if sl_order_id and sl_order_id != "UNKNOWN":
+            if order_manager.is_sl_order_active(user_id, sl_order_id):
+                cancel_ok = order_manager.cancel_order(user_id, sl_order_id)
+                if cancel_ok:
+                    add_log(user_id, "✅ Broker SL order cancelled successfully.")
+                else:
+                    add_log(user_id, "⚠️ SL order cancel failed (it might have already been filled).")
+
+        # Re-check if SL actually filled right before cancel
+        if sl_order_id and sl_order_id != "UNKNOWN":
+            sl_details = order_manager.get_order_status(user_id, sl_order_id)
+            if sl_details and str(sl_details.get("status", "")).lower() in ("complete", "completed", "executed"):
+                sl_fill_price = float(sl_details.get("avgPrice") or sl_details.get("price") or active_trade["option_sl"])
+                add_log(user_id, f"🛑 Broker SL filled during exit check at ₹{sl_fill_price:.2f}!")
+                close_broker_trade(
+                    user_id=user_id,
+                    exit_price=sl_fill_price,
+                    reason="SL_HIT",
+                    trade_id=active_trade.get("db_trade_id"),
+                    broker_order_id=active_trade.get("buy_order_id"),
+                    executed_exit_qty=exit_qty,
+                    exit_order_id=sl_order_id,
+                    entry_price=active_trade.get("entry_price"),
+                    trading_mode=trading_mode,
+                    entry_side=entry_side,
+                )
+                return True
+
+        # 3. Place exit order
+        if exit_side == "BUY":
+            exit_res = order_manager.place_buy_exit_order(user_id, opt_tok, opt_sym, exit_qty)
+        else:
+            exit_res = order_manager.place_sell_order(user_id, opt_tok, opt_sym, exit_qty)
+
+        if not exit_res.get("success"):
+            err_msg = exit_res.get("message", "Unknown")
+            add_log(user_id, f"🚨 {reason} {exit_side} exit FAILED: {err_msg} — MANUAL ACTION NEEDED!")
+            log_error(user_id, f"{reason}_EXIT_FAILED", err_msg, raw=exit_res.get("raw"), severity="CRITICAL")
+            return False
+
+        exit_order_id = exit_res["order_id"]
+        broker_sync.register_bot_exit_order(user_id, exit_order_id, reason)
+
+        exec_info = order_manager.wait_and_get_order_execution(
+            user_id=user_id,
+            order_id=exit_order_id,
+            fallback_price=fallback_ltp or active_trade.get("entry_price"),
+        )
+        if exec_info["is_rejected"]:
+            msg = f"Exit order {exit_order_id} rejected/cancelled by broker ({exec_info['status']})"
+            add_log(user_id, f"🚨 {msg} — MANUAL ACTION NEEDED!")
+            log_error(user_id, "EXIT_ORDER_REJECTED", msg, raw=exec_info.get("order"), severity="CRITICAL")
+            return False
+
+        actual_exit_price = float(exec_info["avg_price"] or fallback_ltp or active_trade.get("entry_price") or 0.0)
+        filled_exit_qty = int(exec_info["filled_qty"] or exit_qty)
+        add_log(
+            user_id,
+            f"✅ {reason} {exit_side} executed at ₹{actual_exit_price:.2f} | Qty: {filled_exit_qty} | Order: {exit_order_id}",
+        )
+
+        close_broker_trade(
+            user_id=user_id,
+            exit_price=actual_exit_price,
+            reason=reason,
+            trade_id=active_trade.get("db_trade_id"),
+            broker_order_id=active_trade.get("buy_order_id"),
+            executed_exit_qty=filled_exit_qty,
+            exit_order_id=exit_order_id,
+            broker_trade_ids=exec_info.get("trade_ids"),
+            entry_price=active_trade.get("entry_price"),
+            trading_mode=trading_mode,
+            entry_side=entry_side,
+        )
+        return True
+
+
 def _run_bot_logic(user_config: dict) -> None:
     user_id     = user_config.get("user_id")
     user_index  = user_config.get("index", "NIFTY")
     user_strategy = user_config.get("strategy", "strategy_one")
     user_mode   = user_config.get("mode", "default")
+    trading_mode = normalize_trading_mode(user_config.get("trading_mode") or get_user_trading_mode(user_id))
     user_sl     = int(user_config.get("sl", 10))
     user_target = int(user_config.get("target", 20))
     user_lots   = int(user_config.get("lots", 1))
-    trade_qty   = user_lots * (30 if user_index == "BANKNIFTY" else 65)
-
-    symbol_token = "99926009" if user_index == "BANKNIFTY" else "99926000"
+    trade_qty   = user_lots * order_manager.get_lot_size_for_symbol(user_index)
 
     if user_strategy == "strategy_one":
         strat_display_name = "Strategy One"
@@ -233,21 +865,20 @@ def _run_bot_logic(user_config: dict) -> None:
         strat_display_name = "Strategy Three"
     else:
         strat_display_name = user_strategy
-    print(f"[RUNNING] Bot active for user: {user_id} | index: {user_index} | strat: {strat_display_name} | lots: {user_lots}")
-    logging.info(f"Initiating {user_index} {strat_display_name} Bot for user {user_id}...")
+
+    print(f"[RUNNING] Bot active for user: {user_id} | index: {user_index} | strat: {strat_display_name} | mode: {trading_mode} | lots: {user_lots}")
+    logging.info(f"Initiating {user_index} {strat_display_name} ({trading_mode}) Bot for user {user_id}...")
 
     # ── Fetch broker session ──────────────────────────────────
     add_log(user_id, "Fetching broker session...")
-    from session_manager import get_user_session
     broker_ctx = get_user_session(user_id)
     if not broker_ctx:
         add_log(user_id, "ERROR: No active broker session found. Please reconnect broker.")
         return
 
-
-
-    # Ensure engine is started (double-failsafe)
+    # Ensure engines are started
     data_fetcher.start_market_data_engine()
+    broker_sync.start_broker_sync_engine()
 
     # ── Wait for Central Market Data Engine to initialize cache ────────────────
     add_log(user_id, "Connecting to Central Market Data cache...")
@@ -258,24 +889,30 @@ def _run_bot_logic(user_config: dict) -> None:
         global_df = data_fetcher.MARKET_DATA_CACHE.get(user_index)
         if global_df is not None and len(global_df) > 0:
             break
+        # If there is a recovered active trade, proceed immediately to monitor it even if yfinance is initializing
+        if user_config.get("recovered_active_trade") is not None:
+            break
         add_log(user_id, "Waiting for central cache initialization...")
         time.sleep(2)
 
-    add_log(user_id, f"[BOT] Started for user {user_id}")
-    add_log(user_id, "[BOT] Waiting for market conditions...")
+    active_trade = user_config.get("recovered_active_trade")
+    if active_trade is not None:
+        add_log(
+            user_id,
+            f"🔄 Recovered open {active_trade.get('trading_mode', trading_mode)} trade: "
+            f"{active_trade['opt_sym']} qty={active_trade['trade_qty']} entry=₹{active_trade['entry_price']:.2f}",
+        )
+    else:
+        add_log(user_id, f"[BOT] Started for user {user_id} ({trading_mode} MODE)")
+        add_log(user_id, "[BOT] Waiting for market conditions...")
 
     last_processed_signal_time = time.time()
     trades_today         = 0
-    active_trade         = None
     last_log_time        = 0
     last_candle_time     = None
     eod_squared_off      = False   # Prevents duplicate EOD exits
-    last_db_check        = 0       # Epoch time of last Supabase safety check
-    cached_user_status   = None    # Cached {"status": str, "bot_running": bool, "cached_at": float}
 
     EOD_SQUAREOFF_TIME = datetime.time(15, 10)  # 3:10 PM IST
-
-    EXCHANGE = "NSE"
 
     while True:
         # ── Stop check (user-initiated) ──────────────────────────────────
@@ -303,71 +940,62 @@ def _run_bot_logic(user_config: dict) -> None:
                 add_log(user_id, "Market closed. Waiting for next session...")
                 time.sleep(60)
                 continue
-            # Reset EOD flag at the start of a new trading day
             if ist_now < market_start:
                 eod_squared_off = False
             time.sleep(30)
             continue
 
+        # Sync local active_trade reference with broker_sync updates (manual/partial exits)
+        with bot_lock:
+            if user_id in running_bots:
+                synced_active = running_bots[user_id].get("active_trade")
+                if synced_active is None and active_trade is not None:
+                    active_trade = None
+                    clear_setup(user_id)
+                elif synced_active is not None:
+                    active_trade = synced_active
+
         # ── EOD Square-off at 3:10 PM IST ────────────────────
         if ist_now.time() >= EOD_SQUAREOFF_TIME and not eod_squared_off:
-            eod_squared_off = True  # Set immediately to prevent re-entry
             if active_trade is not None:
                 add_log(user_id, "⏰ 3:10 PM Auto Exit Triggered")
                 add_log(user_id, "📤 Closing open position at market price")
                 logging.info(f"[EOD] Square-off triggered for user {user_id}")
 
-                # Cancel any pending SL order first
-                if active_trade.get("sl_order_id") and active_trade["sl_order_id"] != "UNKNOWN":
-                    order_manager.cancel_order(user_id, active_trade["sl_order_id"])
-                    logging.info(f"[EOD] SL order {active_trade['sl_order_id']} cancelled.")
-
-                # Retry SELL — place_sell_order now handles retries internally
-                sell_res = order_manager.place_sell_order(
-                    user_id, active_trade["opt_tok"],
-                    active_trade["opt_sym"], active_trade["trade_qty"]
+                current_ltp = data_fetcher.get_ltp(
+                    user_id, "NFO",
+                    active_trade["opt_sym"], active_trade["opt_tok"]
                 )
-                if sell_res.get("success"):
-                    add_log(user_id, f"✅ EOD SELL executed | Order ID: {sell_res['order_id']}")
-                    add_log(user_id, "📌 Trade closed (EOD Square-off)")
-                    logging.info(f"[EOD] SELL confirmed | Order: {sell_res['order_id']}")
-                    # ── Close trade in Supabase ───────────────
-                    current_ltp = data_fetcher.get_ltp(
-                        user_id, "NFO",
-                        active_trade["opt_sym"], active_trade["opt_tok"]
-                    )
-                    eod_exit_price = float(current_ltp) if current_ltp else active_trade["entry_price"]
-                    close_broker_trade(
-                        user_id,
-                        eod_exit_price,
-                        reason="AUTO_310_EXIT",
-                    )
-                    add_log(user_id, "✅ Trade forcefully squared off")
+                exit_outcome = _execute_exit_trade(
+                    user_id=user_id,
+                    active_trade=active_trade,
+                    reason="AUTO_310_EXIT",
+                    fallback_ltp=float(current_ltp) if current_ltp else None,
+                )
+                if exit_outcome == "ALREADY_CLOSED":
+                    broker_sync.reconcile_user_trades(user_id)
+                    exit_outcome = True
+                if exit_outcome:
+                    eod_squared_off = True
+                    active_trade = None
+                    with bot_lock:
+                        if user_id in running_bots:
+                            running_bots[user_id]["active_trade"] = None
+                    add_log(user_id, "🛑 Trade Exited (EOD Square-off)")
+                    clear_setup(user_id)
                 else:
-                    add_log(user_id, f"❌ EOD square-off FAILED — MANUAL ACTION REQUIRED! | Reason: {sell_res.get('message')}")
-                    logging.error(f"[EOD CRITICAL] Could not exit position for user {user_id}! msg={sell_res.get('message')}")
-                    log_error(
-                        user_id, "EOD_SQUAREOFF_FAILED",
-                        sell_res.get("message", "Unknown"),
-                        raw=sell_res.get("raw"),
-                        severity="CRITICAL",
-                    )
-
-                active_trade = None
-                with bot_lock:
-                    if user_id in running_bots:
-                        running_bots[user_id]["active_trade"] = None
-                add_log(user_id, "🛑 Trade Exited")
-                clear_setup(user_id)
+                    # Do NOT clear active_trade or mark eod_squared_off if exit failed — keep monitoring!
+                    time.sleep(5)
+                    continue
             else:
+                eod_squared_off = True
                 add_log(user_id, "⏰ 3:10 PM — No open position. EOD check done.")
 
         if trades_today >= config.MAX_TRADES_PER_DAY:
             add_log(user_id, f"Max trades ({config.MAX_TRADES_PER_DAY}) reached for today.")
             break
 
-        # ── Update Candle Data (Every 5 mins or on loop) ──────
-        # Read from Central Cache instead of fetching yfinance
+        # ── Update Candle Data ──────
         global_df = data_fetcher.MARKET_DATA_CACHE.get(user_index)
         setup = data_fetcher.SHARED_SETUPS.get(user_index, {}).get(user_strategy)
 
@@ -375,12 +1003,10 @@ def _run_bot_logic(user_config: dict) -> None:
             latest = global_df.iloc[-1]
             s_time = setup['time'] if setup else (latest['timestamp_ist'] if 'timestamp_ist' in latest else global_df.index[-1])
 
-            # Logging Candle Info (Only on new candle / setup time change)
             if s_time != last_candle_time:
                 last_candle_time = s_time
                 t_str = s_time.strftime('%H:%M') if hasattr(s_time, 'strftime') else str(s_time)
 
-                # Re-evaluate previous setups to handle invalidation properly
                 had_old_setup = get_setup(user_id) is not None
                 if had_old_setup:
                     add_log(user_id, f"♻️ Previous setup invalidated — new candle formed")
@@ -391,7 +1017,7 @@ def _run_bot_logic(user_config: dict) -> None:
                 add_log(user_id, f"📉 EMA5: {latest['EMA5']:.2f}")
 
                 if setup:
-                    set_setup(user_id, setup) # sync local setup dictionary for user logs/monitoring
+                    set_setup(user_id, setup)
                     if user_strategy == "strategy_two":
                         candle_size = setup['high'] - setup['low']
                         add_log(user_id, f"📊 Candle Size: {candle_size:.2f} points")
@@ -402,94 +1028,59 @@ def _run_bot_logic(user_config: dict) -> None:
                     add_log(user_id, "❌ No setup — candle not above EMA")
                     add_log(user_id, "⏳ Waiting for next candle...")
 
-        # Retrieve local setup for user logging purposes
         setup = get_setup(user_id)
 
         # ── Expire stale setup (30 mins) ──────────────────────
         if setup:
             s_time_dt = setup['time']
             time_diff = (ist_now.replace(tzinfo=None) - s_time_dt.replace(tzinfo=None)).total_seconds()
-            if time_diff > 1800: # 30 minutes
+            if time_diff > 1800:
                 add_log(user_id, "⏳ Setup expired (30 mins). Clearing.")
                 clear_setup(user_id)
                 setup = None
 
-        # ── Open trade monitoring (PREMIUM-BASED) ───────────────
         # ── Open trade monitoring ──────────────────────────────
         if active_trade is not None:
-            # Check if user manually squared off the position at the broker
-            entry_ord_id = active_trade.get("buy_order_id", "")
-            bot_exit_ids = [active_trade.get("sl_order_id", "UNKNOWN"), active_trade.get("buy_order_id", "UNKNOWN")]
-            manual_exit = order_manager.find_manual_exit_order(
-                user_id=user_id,
-                symbol=active_trade["opt_sym"],
-                entry_order_id=entry_ord_id,
-                bot_exit_order_ids=bot_exit_ids
-            )
-            if manual_exit:
-                exit_price = float(manual_exit.get("avgPrice") or manual_exit.get("price") or active_trade["entry_price"])
-                exit_order_id = manual_exit.get("orderId") or manual_exit.get("orderid")
-                add_log(user_id, f"👤 Manual trade exit detected at broker! Closed at ₹{exit_price:.2f} | Order ID: {exit_order_id}")
-                
-                close_broker_trade(user_id, exit_price, reason="MANUAL_EXIT")
-                active_trade = None
-                with bot_lock:
-                    if user_id in running_bots:
-                        running_bots[user_id]["active_trade"] = None
-                clear_setup(user_id)
-                continue
+            trade_mode = normalize_trading_mode(active_trade.get("trading_mode") or trading_mode)
+            trade_strat = active_trade.get("strategy_name") or user_strategy
 
-            if user_strategy == "strategy_three":
-                # Strategy Three Index-based Exit monitoring
-                opt_tok = active_trade["opt_tok"]
-                opt_sym = active_trade["opt_sym"]
-                trade_qty = active_trade["trade_qty"]
-                opt_type = active_trade.get("opt_type", "CE")
-                
+            if trade_strat == "strategy_three":
+                # Strategy Three Index-based Exit monitoring (unchanged signal logic)
+                sig_dir = active_trade.get("signal_direction") or active_trade.get("opt_type") or "CE"
                 live_index_ltp = data_fetcher.MARKET_LTP_CACHE.get(user_index)
-                
-                # Fetch central state stoploss
-                state = data_fetcher.STRATEGY_THREE_STATE[user_index][opt_type]
+                state = data_fetcher.STRATEGY_THREE_STATE[user_index][sig_dir]
                 current_sl = state["current_stoploss"]
-                
+
                 if live_index_ltp is not None and current_sl is not None:
                     trigger_exit = False
-                    exit_reason = ""
-                    if opt_type == "CE":
+                    exit_reason_log = ""
+                    if sig_dir == "CE":
                         if live_index_ltp <= current_sl:
                             trigger_exit = True
-                            exit_reason = f"Index crossed CALL SL ({live_index_ltp:.2f} <= {current_sl:.2f})"
+                            exit_reason_log = f"Index crossed CALL SL ({live_index_ltp:.2f} <= {current_sl:.2f})"
                     else:
                         if live_index_ltp >= current_sl:
                             trigger_exit = True
-                            exit_reason = f"Index crossed PUT SL ({live_index_ltp:.2f} >= {current_sl:.2f})"
-                            
+                            exit_reason_log = f"Index crossed PUT SL ({live_index_ltp:.2f} >= {current_sl:.2f})"
+
                     if trigger_exit:
-                        add_log(user_id, f"🛑 Stop Loss Hit! {exit_reason}. Placing market sell order...")
-                        sell_res = order_manager.place_sell_order(user_id, opt_tok, opt_sym, trade_qty)
-                        
-                        exit_price = 0.0
-                        if sell_res.get("success"):
-                            sell_order_id = sell_res["order_id"]
-                            add_log(user_id, f"✅ Market sell executed | Order: {sell_order_id}")
-                            
-                            # Retrieve filled price
-                            order_details = order_manager.get_order_status(user_id, sell_order_id)
-                            if order_details:
-                                order_status = str(order_details.get("status", "")).lower()
-                                if order_status in ["complete", "completed", "executed"]:
-                                    exit_price = float(order_details.get("avgPrice") or order_details.get("price") or 0.0)
-                                    add_log(user_id, f"✅ Market sell filled price: ₹{exit_price:.2f}")
-                            close_broker_trade(user_id, exit_price, reason="SL_HIT")
-                        else:
-                            add_log(user_id, f"⚠️ Market sell failed: {sell_res.get('message')} — MANUAL EXIT NEEDED")
-                            
-                        active_trade = None
-                        with bot_lock:
-                            if user_id in running_bots:
-                                running_bots[user_id]["active_trade"] = None
-                                
-                        clear_setup(user_id)
+                        add_log(user_id, f"🛑 Stop Loss Hit! {exit_reason_log}. Placing market {active_trade.get('exit_side', 'SELL')} order...")
+                        opt_ltp_now = data_fetcher.get_ltp(user_id, "NFO", active_trade["opt_sym"], active_trade["opt_tok"])
+                        exit_outcome = _execute_exit_trade(
+                            user_id=user_id,
+                            active_trade=active_trade,
+                            reason="SL_HIT",
+                            fallback_ltp=float(opt_ltp_now) if opt_ltp_now else None,
+                        )
+                        if exit_outcome == "ALREADY_CLOSED":
+                            broker_sync.reconcile_user_trades(user_id)
+                            exit_outcome = True
+                        if exit_outcome:
+                            active_trade = None
+                            with bot_lock:
+                                if user_id in running_bots:
+                                    running_bots[user_id]["active_trade"] = None
+                            clear_setup(user_id)
             else:
                 # 1. Track the option premium price
                 current_opt_ltp_raw = data_fetcher.get_ltp(
@@ -498,234 +1089,174 @@ def _run_bot_logic(user_config: dict) -> None:
                 if current_opt_ltp_raw is not None:
                     current_opt_ltp = float(current_opt_ltp_raw)
 
-                    # 2. Check if Target is hit (Profit Booking)
-                    if current_opt_ltp >= active_trade["option_target"]:
-                        add_log(user_id, f"🎯 Target level reached ({current_opt_ltp:.2f}). Cancelling broker SL order...")
-                        
-                        sl_order_id = active_trade.get("sl_order_id")
-                        if sl_order_id and sl_order_id != "UNKNOWN":
-                            cancel_ok = order_manager.cancel_order(user_id, sl_order_id)
-                            if cancel_ok:
-                                add_log(user_id, "✅ Broker SL order cancelled successfully.")
-                            else:
-                                add_log(user_id, "⚠️ SL order cancel failed (it might have already been filled).")
-
-                        # Place the profit booking (market sell) order
-                        tgt_res = order_manager.place_sell_order(
-                            user_id, active_trade["opt_tok"],
-                            active_trade["opt_sym"], active_trade["trade_qty"]
+                    # 2. Check Target Hit (Buyer: premium >= target | Seller: premium <= target)
+                    target_hit = (
+                        current_opt_ltp <= active_trade["option_target"]
+                        if trade_mode == "SELLER"
+                        else current_opt_ltp >= active_trade["option_target"]
+                    )
+                    if target_hit:
+                        add_log(user_id, f"🎯 Target level reached (₹{current_opt_ltp:.2f}, Target: ₹{active_trade['option_target']:.2f}). Exiting...")
+                        exit_outcome = _execute_exit_trade(
+                            user_id=user_id,
+                            active_trade=active_trade,
+                            reason="TARGET_HIT",
+                            fallback_ltp=current_opt_ltp,
                         )
-                        if tgt_res.get("success"):
-                            add_log(user_id, f"🎯 PREMIUM Target Hit ({current_opt_ltp})! SELL confirmed | Order: {tgt_res['order_id']}")
-                            close_broker_trade(user_id, current_opt_ltp, reason="TARGET_HIT")
-                        else:
-                            add_log(user_id, f"⚠️ Target reached but SELL failed: {tgt_res.get('message')} — MANUAL EXIT NEEDED")
-                            logging.error(f"[TARGET SELL FAIL] user={user_id} msg={tgt_res.get('message')}")
-                            log_error(user_id, "TARGET_SELL_FAILED", tgt_res.get("message", "Unknown"), raw=tgt_res.get("raw"), severity="ERROR")
-                        
-                        active_trade = None
-                        with bot_lock:
-                            if user_id in running_bots:
-                                running_bots[user_id]["active_trade"] = None
-                        add_log(user_id, "🛑 Trade Exited")
+                        if exit_outcome == "ALREADY_CLOSED":
+                            broker_sync.reconcile_user_trades(user_id)
+                            exit_outcome = True
+                        if exit_outcome:
+                            active_trade = None
+                            with bot_lock:
+                                if user_id in running_bots:
+                                    running_bots[user_id]["active_trade"] = None
+                            add_log(user_id, "🛑 Trade Exited")
                         continue
 
-                    # 3. Check if broker-side SL is hit/filled or needs backup execution
+                    # 3. Check Broker SL order or Backup SL threshold
                     sl_order_id = active_trade.get("sl_order_id")
-                    sl_hit_detected = False
-                    sl_fill_price = None
+                    sl_breached = (
+                        current_opt_ltp >= active_trade["option_sl"]
+                        if trade_mode == "SELLER"
+                        else current_opt_ltp <= active_trade["option_sl"]
+                    )
 
                     if sl_order_id and sl_order_id != "UNKNOWN":
-                        # Check status of the active SL order at the broker
                         sl_order_details = order_manager.get_order_status(user_id, sl_order_id)
                         if sl_order_details:
                             status = str(sl_order_details.get("status", "")).lower()
-                            
-                            if status in ["complete", "completed", "executed"]:
-                                sl_fill_price = float(sl_order_details.get("avgPrice") or sl_order_details.get("price") or active_trade["option_sl"])
-                                add_log(user_id, f"🛑 Broker Stoploss filled at ₹{sl_fill_price:.2f}!")
-                                sl_hit_detected = True
-                            elif status in ["rejected", "cancelled", "canceled"]:
-                                # Emergency backup: SL order was rejected or cancelled, but price has crossed the threshold!
-                                if current_opt_ltp <= active_trade["option_sl"]:
-                                    add_log(user_id, f"⚠️ Broker SL order was {status.upper()}! Placing emergency market exit at ₹{current_opt_ltp:.2f}...")
-                                        # Place emergency market exit
-                                    sl_res = order_manager.place_sell_order(
-                                        user_id, active_trade["opt_tok"],
-                                        active_trade["opt_sym"], active_trade["trade_qty"]
-                                    )
-                                    if sl_res.get("success"):
-                                        sl_fill_price = current_opt_ltp
-                                        sl_hit_detected = True
-                                    else:
-                                        add_log(user_id, f"🚨 Emergency market exit FAILED: {sl_res.get('message')} — MANUAL ACTION NEEDED!")
-                    else:
-                        # SL order ID is UNKNOWN (fallback bot-side monitoring)
-                        if current_opt_ltp <= active_trade["option_sl"]:
-                            add_log(user_id, f"🛑 Option price dropped to ₹{current_opt_ltp:.2f} (SL: ₹{active_trade['option_sl']:.2f}). Placing market sell...")
-                            sl_res = order_manager.place_sell_order(
-                                user_id, active_trade["opt_tok"],
-                                active_trade["opt_sym"], active_trade["trade_qty"]
-                            )
-                            if sl_res.get("success"):
-                                sl_fill_price = current_opt_ltp
-                                sl_hit_detected = True
-                            else:
-                                add_log(user_id, f"⚠️ Backup SL market exit FAILED: {sl_res.get('message')} — MANUAL ACTION NEEDED!")
-
-                    if sl_hit_detected:
-                        exit_val = sl_fill_price if sl_fill_price else active_trade["option_sl"]
-                        close_broker_trade(user_id, exit_val, reason="SL_HIT")
-                        active_trade = None
-                        with bot_lock:
-                            if user_id in running_bots:
-                                running_bots[user_id]["active_trade"] = None
-                        add_log(user_id, "🛑 Trade Exited")
-                        continue
+                            if status in ("complete", "completed", "executed"):
+                                broker_sync.register_bot_exit_order(user_id, sl_order_id, "SL_HIT")
+                                sync_res = broker_sync.reconcile_user_trades(user_id)
+                                if sync_res.get("ok"):
+                                    sl_fill_price = float(sl_order_details.get("avgPrice") or sl_order_details.get("price") or active_trade["option_sl"])
+                                    add_log(user_id, f"🛑 Broker Stoploss filled at ₹{sl_fill_price:.2f}!")
+                                    active_trade = None
+                                    with bot_lock:
+                                        if user_id in running_bots:
+                                            running_bots[user_id]["active_trade"] = None
+                                    add_log(user_id, "🛑 Trade Exited")
+                                    continue
+                            elif status in ("rejected", "cancelled", "canceled") and sl_breached:
+                                add_log(user_id, f"⚠️ Broker SL order was {status.upper()}! Placing emergency market exit at ₹{current_opt_ltp:.2f}...")
+                                exit_outcome = _execute_exit_trade(
+                                    user_id=user_id,
+                                    active_trade=active_trade,
+                                    reason="SL_HIT",
+                                    fallback_ltp=current_opt_ltp,
+                                )
+                                if exit_outcome == "ALREADY_CLOSED":
+                                    broker_sync.reconcile_user_trades(user_id)
+                                    exit_outcome = True
+                                if exit_outcome:
+                                    active_trade = None
+                                    with bot_lock:
+                                        if user_id in running_bots:
+                                            running_bots[user_id]["active_trade"] = None
+                                    add_log(user_id, "🛑 Trade Exited")
+                                    continue
+                    elif sl_breached:
+                        add_log(user_id, f"🛑 Option price hit SL ₹{current_opt_ltp:.2f} (SL: ₹{active_trade['option_sl']:.2f}). Placing market exit...")
+                        exit_outcome = _execute_exit_trade(
+                            user_id=user_id,
+                            active_trade=active_trade,
+                            reason="SL_HIT",
+                            fallback_ltp=current_opt_ltp,
+                        )
+                        if exit_outcome == "ALREADY_CLOSED":
+                            broker_sync.reconcile_user_trades(user_id)
+                            exit_outcome = True
+                        if exit_outcome:
+                            active_trade = None
+                            with bot_lock:
+                                if user_id in running_bots:
+                                    running_bots[user_id]["active_trade"] = None
+                            add_log(user_id, "🛑 Trade Exited")
+                            continue
 
             time.sleep(1)
             continue
 
         # ── Entry phase (triggered by central signals) ─────────
         if active_trade is None:
-            # Check setup for periodic logging
             if user_strategy in ["strategy_one", "strategy_two"] and setup:
                 if time.time() - last_log_time > 300:
                     add_log(user_id, f"🧠 Active Setup:\nWatching breakdown below {setup['low']:.2f}")
                     add_log(user_id, "⏳ Monitoring price...")
                     last_log_time = time.time()
 
-            # Poll for broadcast signal
             signal = data_fetcher.SHARED_SIGNALS.get(user_index, {}).get(user_strategy)
             if signal is not None:
-                # Check if signal is fresh and has not been processed yet by this user
                 if signal["timestamp"] > last_processed_signal_time:
-                    # Enforce Trade Entry Time Window constraint: 10:00 AM IST to 3:00 PM IST
                     ist_now = datetime.datetime.now(config.TIMEZONE)
                     if not (datetime.time(10, 0) <= ist_now.time() < datetime.time(15, 0)):
                         add_log(user_id, f"⚠️ Ignored signal at {ist_now.strftime('%H:%M:%S')} - outside 10:00 AM - 3:00 PM trading window.")
                         last_processed_signal_time = signal["timestamp"]
                         continue
 
-                    # Signal is valid for up to 60 seconds
                     if time.time() - signal["timestamp"] < 60:
                         last_processed_signal_time = signal["timestamp"]
 
-                        # Delete signal immediately from SHARED_SIGNALS so it cannot be consumed again
-                        with data_fetcher.market_cache_lock:
-                            if user_index in data_fetcher.SHARED_SIGNALS and user_strategy in data_fetcher.SHARED_SIGNALS[user_index]:
-                                data_fetcher.SHARED_SIGNALS[user_index][user_strategy] = None
+                        # Always re-read latest trading_mode per user
+                        trading_mode = normalize_trading_mode(user_config.get("trading_mode") or get_user_trading_mode(user_id))
 
-                        # Consume signal
                         if user_strategy == "strategy_three":
-                            opt_tok = signal.get("opt_tok")
-                            opt_sym = signal.get("opt_sym")
-                            option_ltp = signal.get("option_ltp")
-                            opt_type = signal.get("signal_type", "CE")
+                            opt_tok, opt_sym, option_ltp, target_opt_type, sig_dir = resolve_option_for_mode(
+                                user_id, signal, user_index, trading_mode
+                            )
                             atm_strike = signal.get("atm_strike")
-                            
-                            add_log(user_id, f"🔥 STRATEGY THREE {opt_type} signal detected for {user_index} ATM {atm_strike} | Option: {opt_sym}")
-                            
+                            add_log(
+                                user_id,
+                                f"🔥 STRATEGY THREE {sig_dir} signal ({trading_mode}) for {user_index} ATM {atm_strike} | Option: {opt_sym}",
+                            )
                             if opt_tok and option_ltp:
-                                # We store dummy/placeholder values for SL/Target on option premium
-                                opt_sl_price = 0.0
-                                opt_target_price = 999999.0
-
-                                # ── 1.1 Store Strategy Signal ──────────────────
-                                strat_id = store_strategy_trade(
+                                new_trade = _execute_entry_trade(
                                     user_id=user_id,
-                                    symbol=opt_sym,
-                                    qty=trade_qty,
-                                    entry_price=option_ltp,
-                                    sl=opt_sl_price,
-                                    target=opt_target_price,
+                                    user_index=user_index,
+                                    user_strategy=user_strategy,
+                                    user_mode=user_mode,
+                                    trading_mode=trading_mode,
+                                    user_sl=user_sl,
+                                    user_target=user_target,
+                                    trade_qty=trade_qty,
+                                    opt_tok=opt_tok,
+                                    opt_sym=opt_sym,
+                                    option_ltp=float(option_ltp),
+                                    target_opt_type=target_opt_type,
+                                    signal_direction=sig_dir,
+                                    strat_entry_price=float(option_ltp),
+                                    strat_sl_price=0.0,
+                                    strat_target_price=999999.0,
+                                    setup=None,
+                                    place_broker_sl=False,
                                 )
-
-                                # ── 2. Place BUY and validate strictly ──────────────
-                                buy_res = order_manager.place_buy_order(
-                                    user_id, opt_tok, opt_sym, trade_qty
-                                )
-
-                                if buy_res.get("success"):
-                                    buy_order_id = buy_res["order_id"]
-                                    order_details = order_manager.get_order_status(user_id, buy_order_id)
-                                    order_status = str(order_details.get("status", "")).lower() if order_details else "unknown"
-
-                                    if order_status in ["complete", "completed", "executed"]:
-                                        executed_price = float(order_details.get("avgPrice") or order_details.get("price") or option_ltp)
-                                        add_log(user_id, f"✅ BUY executed at {executed_price:.2f} | Order: {buy_order_id}")
-
-                                        # ── 5. Store Real Broker Execution ──────────────
-                                        store_broker_trade(
-                                            user_id=user_id,
-                                            strategy_trade_id=strat_id,
-                                            symbol=opt_sym,
-                                            qty=trade_qty,
-                                            executed_price=executed_price,
-                                            sl=opt_sl_price,
-                                            target=opt_target_price,
-                                            broker_order_id=buy_order_id,
-                                        )
-
-                                        # Note: Skip placing Stop-Loss order at broker since the SL belongs to the INDEX
-
-                                        # Mark trade active ONLY after confirmed BUY execution
-                                        active_trade = {
-                                            "opt_tok":      opt_tok,
-                                            "opt_sym":      opt_sym,
-                                            "trade_qty":    trade_qty,
-                                            "entry_price":  executed_price,
-                                            "option_sl":    opt_sl_price,
-                                            "option_target": opt_target_price,
-                                            "buy_order_id": buy_order_id,
-                                            "sl_order_id":  "UNKNOWN",
-                                            "opt_type":     opt_type
-                                        }
-                                        with bot_lock:
-                                            if user_id in running_bots:
-                                                running_bots[user_id]["active_trade"] = active_trade
-                                        add_log(user_id, "✅ Trade Entered")
-
-                                        trades_today += 1
-                                        clear_setup(user_id)
-                                    else:
-                                        msg = f"Order {buy_order_id} not executed. Status: {order_status}"
-                                        add_log(user_id, f"❌ {msg}")
-                                        logging.error(f"[BUY FAILED EXECUTION] user={user_id} | {msg}")
-                                        log_error(user_id, "ORDER_NOT_FILLED", msg, raw=order_details, severity="ERROR")
-                                        clear_setup(user_id)
-                                        data_fetcher.reset_strategy_three_state(user_index, opt_type)
-                                else:
-                                    add_log(user_id, f"❌ BUY order failed: {buy_res.get('message')}")
-                                    logging.error(f"[BUY FAIL] user={user_id} | msg={buy_res.get('message')} | raw={buy_res.get('raw')}")
-                                    log_error(
-                                        user_id, "ORDER_FAILED",
-                                        buy_res.get("message", "Unknown broker error"),
-                                        raw=buy_res.get("raw"),
-                                        severity="ERROR",
-                                    )
+                                if new_trade:
+                                    active_trade = new_trade
+                                    with bot_lock:
+                                        if user_id in running_bots:
+                                            running_bots[user_id]["active_trade"] = active_trade
+                                    add_log(user_id, "✅ Trade Entered")
+                                    trades_today += 1
                                     clear_setup(user_id)
-                                    data_fetcher.reset_strategy_three_state(user_index, opt_type)
+                                else:
+                                    clear_setup(user_id)
+                                    data_fetcher.reset_strategy_three_state(user_index, sig_dir)
                             else:
-                                add_log(user_id, f"❌ Failed to fetch option data for Strategy Three signal")
+                                add_log(user_id, "❌ Failed to fetch option data for Strategy Three signal")
                                 clear_setup(user_id)
-                                data_fetcher.reset_strategy_three_state(user_index, opt_type)
+                                data_fetcher.reset_strategy_three_state(user_index, sig_dir)
                         else:
                             setup = signal["setup"]
                             index_ltp = signal["entry_price"]
+                            add_log(user_id, f"🔥 Breakdown triggered at {index_ltp:.2f} ({trading_mode} MODE)")
 
-                            add_log(user_id, f"🔥 Breakdown triggered at {index_ltp:.2f}")
-
-                            # 1. Calculate candle_range
-                            candle_range = setup['high'] - setup['low']
-
+                            candle_range = setup["high"] - setup["low"]
                             if candle_range <= 0:
                                 add_log(user_id, "⚠️ Warning: invalid candle range. Skipping.")
                                 clear_setup(user_id)
                             else:
-                                entry_price = setup['low']
-
-                                # SL/Target calculation supports both Default and Custom modes.
+                                entry_price = setup["low"]
                                 if user_mode == "custom":
                                     sl_points = user_sl
                                     target_points = user_target
@@ -734,142 +1265,56 @@ def _run_bot_logic(user_config: dict) -> None:
                                         candle_size_val = setup.get("candle_size", candle_range)
                                         sl_points = min(candle_size_val, 20)
                                         target_points = 2 * sl_points
-                                        add_log(user_id, f"Strategy Two Setup Candle Size: {candle_size_val:.2f}")
-                                        add_log(user_id, f"Strategy Two SL Points: {sl_points:.2f}")
                                     else:
-                                        # Strategy One default logic
                                         sl_points = min(candle_range, 20)
                                         target_points = 2 * sl_points
 
                                 sl_price = entry_price + sl_points
                                 target_price = entry_price - target_points
-
                                 add_log(user_id, f"📊 Strategy Signal Detected (INDEX):\ncandle_range: {candle_range:.2f}\nentry_price: {entry_price:.2f}")
 
-                                # ── Read pre-selected instrument from central signal ──
-                                opt_tok = signal.get("opt_tok")
-                                opt_sym = signal.get("opt_sym")
-                                option_ltp = signal.get("option_ltp")
-
-                                logging.info(f"[SHARED INSTRUMENT] User={user_id} Token={opt_tok} Symbol={opt_sym} LTP={option_ltp}")
-                                add_log(user_id, f"🔍 Instrument loaded from signal: tok={opt_tok} sym={opt_sym} ltp={option_ltp}")
+                                opt_tok, opt_sym, option_ltp, target_opt_type, sig_dir = resolve_option_for_mode(
+                                    user_id, signal, user_index, trading_mode
+                                )
+                                logging.info(f"[SHARED INSTRUMENT] User={user_id} Mode={trading_mode} Token={opt_tok} Symbol={opt_sym} LTP={option_ltp}")
+                                add_log(user_id, f"🔍 Instrument selected ({trading_mode}): tok={opt_tok} sym={opt_sym} ltp={option_ltp}")
 
                                 if opt_tok and option_ltp:
-                                    # ── 1. Store Strategy Signal ──────────────────
-                                    strat_id = store_strategy_trade(
+                                    new_trade = _execute_entry_trade(
                                         user_id=user_id,
-                                        symbol=opt_sym,
-                                        qty=trade_qty,
-                                        entry_price=entry_price, # Store index entry
-                                        sl=sl_price,             # Store index SL
-                                        target=target_price,     # Store index Target
+                                        user_index=user_index,
+                                        user_strategy=user_strategy,
+                                        user_mode=user_mode,
+                                        trading_mode=trading_mode,
+                                        user_sl=user_sl,
+                                        user_target=user_target,
+                                        trade_qty=trade_qty,
+                                        opt_tok=opt_tok,
+                                        opt_sym=opt_sym,
+                                        option_ltp=float(option_ltp),
+                                        target_opt_type=target_opt_type,
+                                        signal_direction=sig_dir,
+                                        strat_entry_price=entry_price,
+                                        strat_sl_price=sl_price,
+                                        strat_target_price=target_price,
+                                        setup=setup,
+                                        place_broker_sl=True,
                                     )
-
-                                    # ── 2. Place BUY and validate strictly ──────────────
-                                    buy_res = order_manager.place_buy_order(
-                                        user_id, opt_tok, opt_sym, trade_qty
-                                    )
-
-                                    if buy_res.get("success"):
-                                        buy_order_id = buy_res["order_id"]
-
-                                        # ── 3. Verify Order Status with Broker ──────────────
-                                        order_details = order_manager.get_order_status(user_id, buy_order_id)
-                                        order_status = str(order_details.get("status", "")).lower() if order_details else "unknown"
-
-                                        if order_status in ["complete", "completed", "executed"]:
-                                            executed_price = float(order_details.get("avgPrice") or order_details.get("price") or option_ltp)
-                                            add_log(user_id, f"✅ BUY executed at {executed_price:.2f} | Order: {buy_order_id}")
-
-                                            # ── 4. Calculate Premium SL/Target ──────────────
-                                            if user_mode == "custom":
-                                                opt_sl_pts = user_sl
-                                                opt_tgt_pts = user_target
-                                            else:
-                                                if user_strategy == "strategy_one":
-                                                    opt_sl_pts = 20
-                                                    opt_tgt_pts = 40
-                                                elif user_strategy == "strategy_two":
-                                                    candle_size_val = setup.get("candle_size", setup['high'] - setup['low'])
-                                                    opt_sl_pts = min(candle_size_val, 20)
-                                                    opt_tgt_pts = opt_sl_pts * 2
-                                                    add_log(user_id, f"Strategy Two Setup Candle Size: {candle_size_val:.2f}")
-                                                    add_log(user_id, f"Strategy Two SL Points: {opt_sl_pts:.2f}")
-                                                else:
-                                                    opt_sl_pts = 20
-                                                    opt_tgt_pts = 40
-
-                                            opt_sl_price = round(executed_price - opt_sl_pts, 2)
-                                            opt_target_price = round(executed_price + opt_tgt_pts, 2)
-
-                                            add_log(user_id, f"💰 Premium SL: {opt_sl_price} | Target: {opt_target_price}")
-
-                                            # ── 5. Store Real Broker Execution ──────────────
-                                            store_broker_trade(
-                                                user_id=user_id,
-                                                strategy_trade_id=strat_id,
-                                                symbol=opt_sym,
-                                                qty=trade_qty,
-                                                executed_price=executed_price,
-                                                sl=opt_sl_price,        # Store Option SL
-                                                target=opt_target_price, # Store Option Target
-                                                broker_order_id=buy_order_id,
-                                            )
-
-                                            # ── 5.5 Place Stop-Loss Order at Broker ──────────────
-                                            add_log(user_id, f"📤 Placing Stoploss order at broker for {opt_sl_price:.2f}...")
-                                            sl_res = order_manager.place_sl_order(
-                                                user_id, opt_tok, opt_sym, trade_qty, opt_sl_price
-                                            )
-                                            sl_order_id = "UNKNOWN"
-                                            if sl_res.get("success"):
-                                                sl_order_id = sl_res["order_id"]
-                                                add_log(user_id, f"✅ Stoploss order placed at broker | Order ID: {sl_order_id}")
-                                            else:
-                                                add_log(user_id, f"⚠️ Failed to place SL at broker! Error: {sl_res.get('message')} — BOT WILL MONITOR AS BACKUP")
-
-                                            # Mark trade active ONLY after confirmed BUY execution
-                                            active_trade = {
-                                                "opt_tok":      opt_tok,
-                                                "opt_sym":      opt_sym,
-                                                "trade_qty":    trade_qty,
-                                                "entry_price":  executed_price, # Option price
-                                                "option_sl":    opt_sl_price,
-                                                "option_target": opt_target_price,
-                                                "buy_order_id": buy_order_id,
-                                                "sl_order_id":  sl_order_id,
-                                            }
-                                            with bot_lock:
-                                                if user_id in running_bots:
-                                                    running_bots[user_id]["active_trade"] = active_trade
-                                            add_log(user_id, "✅ Trade Entered")
-
-                                            trades_today += 1
-                                            clear_setup(user_id)
-                                        else:
-                                            # Broker rejected order or it wasn't filled
-                                            msg = f"Order {buy_order_id} not executed. Status: {order_status}"
-                                            add_log(user_id, f"❌ {msg}")
-                                            logging.error(f"[BUY FAILED EXECUTION] user={user_id} | {msg}")
-                                            log_error(user_id, "ORDER_NOT_FILLED", msg, raw=order_details, severity="ERROR")
-                                            clear_setup(user_id)
+                                    if new_trade:
+                                        active_trade = new_trade
+                                        with bot_lock:
+                                            if user_id in running_bots:
+                                                running_bots[user_id]["active_trade"] = active_trade
+                                        add_log(user_id, "✅ Trade Entered")
+                                        trades_today += 1
+                                        clear_setup(user_id)
                                     else:
-                                        # BUY failed — do NOT mark trade as active
-                                        add_log(user_id, f"❌ BUY order failed: {buy_res.get('message')}")
-                                        logging.error(f"[BUY FAIL] user={user_id} | msg={buy_res.get('message')} | raw={buy_res.get('raw')}")
-                                        log_error(
-                                            user_id, "ORDER_FAILED",
-                                            buy_res.get("message", "Unknown broker error"),
-                                            raw=buy_res.get("raw"),
-                                            severity="ERROR",
-                                        )
                                         clear_setup(user_id)
                                 else:
                                     reason = []
                                     if not opt_tok:
                                         reason.append("No ATM token found in instrument list")
                                     elif not option_ltp:
-                                        from session_manager import has_session
                                         if not has_session(user_id):
                                             reason.append("ATM token found successfully but option LTP fetch failed due to broker authentication failure.")
                                         else:

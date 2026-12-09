@@ -21,6 +21,28 @@ import yfinance as yf
 import config
 import threading
 import strategy_three
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+
+_YF_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="yf-dl")
+
+MARKET_DATA_HEALTH = {
+    "NIFTY": {
+        "last_success_ts": 0.0,
+        "last_ltp_ts": 0.0,
+        "last_candle_ts": None,
+        "consecutive_failures": 0,
+        "last_error": None,
+    },
+    "BANKNIFTY": {
+        "last_success_ts": 0.0,
+        "last_ltp_ts": 0.0,
+        "last_candle_ts": None,
+        "consecutive_failures": 0,
+        "last_error": None,
+    },
+    "engine_heartbeat": 0.0,
+    "option_engine_heartbeat": 0.0,
+}
 
 BASE_URL = "https://api.tradejini.com/v2"
 
@@ -236,16 +258,74 @@ def reset_strategy_three_state(index_name: str, opt_type: str = None):
 
 
 
+def is_market_data_fresh(index_name: str, max_ltp_age: float = 90.0) -> tuple[bool, str]:
+    """
+    Verify that market data and LTP for `index_name` are populated and recently updated.
+    Returns (is_fresh, reason).
+    """
+    idx = (index_name or "NIFTY").upper()
+    now_ts = time.time()
+    with market_cache_lock:
+        df = MARKET_DATA_CACHE.get(idx)
+        ltp = MARKET_LTP_CACHE.get(idx)
+        health = dict(MARKET_DATA_HEALTH.get(idx, {}))
+
+    if df is None or (hasattr(df, "empty") and df.empty):
+        return False, f"{idx} candle cache is empty"
+    if ltp is None:
+        return False, f"{idx} live LTP is unavailable"
+
+    last_ltp_ts = float(health.get("last_ltp_ts") or 0.0)
+    last_success_ts = float(health.get("last_success_ts") or 0.0)
+    if last_ltp_ts <= 0 or last_success_ts <= 0:
+        return False, f"{idx} has no verified market data timestamp"
+
+    age = now_ts - last_ltp_ts
+    if age > max_ltp_age:
+        return False, f"{idx} market data is stale ({age:.1f}s old > {max_ltp_age:.0f}s limit)"
+
+    return True, "fresh"
+
+
+def get_market_data_health() -> dict:
+    """Return a thread-safe snapshot of market-data engine health."""
+    now_ts = time.time()
+    with market_cache_lock:
+        snapshot = {
+            "engine_heartbeat_age": round(now_ts - MARKET_DATA_HEALTH["engine_heartbeat"], 2)
+            if MARKET_DATA_HEALTH["engine_heartbeat"] else None,
+            "option_engine_heartbeat_age": round(now_ts - MARKET_DATA_HEALTH["option_engine_heartbeat"], 2)
+            if MARKET_DATA_HEALTH["option_engine_heartbeat"] else None,
+            "updated_at": MARKET_DATA_CACHE["updated_at"].isoformat() if MARKET_DATA_CACHE.get("updated_at") else None,
+        }
+        for idx in ("NIFTY", "BANKNIFTY"):
+            h = MARKET_DATA_HEALTH[idx]
+            fresh, reason = False, "uninitialized"
+            if h["last_ltp_ts"] > 0 and MARKET_LTP_CACHE.get(idx) is not None:
+                age = now_ts - h["last_ltp_ts"]
+                fresh = age <= 90.0
+                reason = "fresh" if fresh else f"stale ({age:.1f}s)"
+            snapshot[idx] = {
+                "ltp": MARKET_LTP_CACHE.get(idx),
+                "fresh": fresh,
+                "reason": reason,
+                "consecutive_failures": h["consecutive_failures"],
+                "last_error": h["last_error"],
+                "last_success_age": round(now_ts - h["last_success_ts"], 2) if h["last_success_ts"] else None,
+            }
+        return snapshot
+
+
 def start_market_data_engine():
     global _engine_started
     with _engine_lock:
         if not _engine_started:
             import session_manager
             # Start Market data loop
-            t1 = threading.Thread(target=_market_data_engine_loop, daemon=True)
+            t1 = threading.Thread(target=_market_data_engine_loop, daemon=True, name="market-data-engine")
             t1.start()
             # Start Option LTP polling loop
-            t2 = threading.Thread(target=_option_ltp_engine_loop, daemon=True)
+            t2 = threading.Thread(target=_option_ltp_engine_loop, daemon=True, name="option-ltp-engine")
             t2.start()
             # Start Central User Status Sync loop
             session_manager.start_user_status_sync_loop()
@@ -259,6 +339,7 @@ def _option_ltp_engine_loop():
     logging.info("[OPTION ENGINE] Central Option LTP Engine loop started.")
     while True:
         try:
+            MARKET_DATA_HEALTH["option_engine_heartbeat"] = time.time()
             now = time.time()
             active_tokens = []
             with option_cache_lock:
@@ -348,23 +429,32 @@ def _market_data_engine_loop():
     nifty_df = initialize_hybrid_ema("NIFTY")
     banknifty_df = initialize_hybrid_ema("BANKNIFTY")
 
+    init_ts = time.time()
     with market_cache_lock:
         MARKET_DATA_CACHE["NIFTY"] = nifty_df
         MARKET_DATA_CACHE["BANKNIFTY"] = banknifty_df
-        MARKET_DATA_CACHE["updated_at"] = datetime.datetime.now()
+        MARKET_DATA_HEALTH["engine_heartbeat"] = init_ts
         if nifty_df is not None and not nifty_df.empty:
             MARKET_LTP_CACHE["NIFTY"] = float(nifty_df['close'].iloc[-1])
+            MARKET_DATA_CACHE["updated_at"] = datetime.datetime.now()
+            MARKET_DATA_HEALTH["NIFTY"]["last_success_ts"] = init_ts
+            MARKET_DATA_HEALTH["NIFTY"]["last_ltp_ts"] = init_ts
         if banknifty_df is not None and not banknifty_df.empty:
             MARKET_LTP_CACHE["BANKNIFTY"] = float(banknifty_df['close'].iloc[-1])
+            MARKET_DATA_CACHE["updated_at"] = datetime.datetime.now()
+            MARKET_DATA_HEALTH["BANKNIFTY"]["last_success_ts"] = init_ts
+            MARKET_DATA_HEALTH["BANKNIFTY"]["last_ltp_ts"] = init_ts
 
     last_candle_time = {
         "NIFTY": {"strategy_one": None, "strategy_two": None},
         "BANKNIFTY": {"strategy_one": None, "strategy_two": None}
     }
+    last_idle_heartbeat_log = 0.0
 
     while True:
         try:
             time.sleep(5)
+            MARKET_DATA_HEALTH["engine_heartbeat"] = time.time()
 
             # Get active indices from running bots and ongoing strategy sequences
             active_indices = set()
@@ -384,6 +474,9 @@ def _market_data_engine_loop():
                     active_indices.add(idx_name)
 
             if not active_indices:
+                if time.time() - last_idle_heartbeat_log >= 60.0:
+                    logging.info("[MARKET ENGINE] Heartbeat OK (no active bots — idle)")
+                    last_idle_heartbeat_log = time.time()
                 continue
 
             # Central fetch log
@@ -399,23 +492,48 @@ def _market_data_engine_loop():
 
             # Fetch NIFTY & BANKNIFTY (active only)
             raw_dfs = {}
+            any_index_updated = False
             for index_name, ticker in [("NIFTY", "^NSEI"), ("BANKNIFTY", "^NSEBANK")]:
                 if index_name not in active_indices:
                     continue
+
+                # Auto-recover if startup initialize_hybrid_ema failed or cache is None
+                with market_cache_lock:
+                    need_init = MARKET_DATA_CACHE.get(index_name) is None or (
+                        hasattr(MARKET_DATA_CACHE.get(index_name), "empty") and MARKET_DATA_CACHE.get(index_name).empty
+                    )
+                if need_init:
+                    logging.warning(f"[MARKET ENGINE] {index_name} cache uninitialized — attempting recovery init...")
+                    reinit_df = initialize_hybrid_ema(index_name)
+                    if reinit_df is not None and not reinit_df.empty:
+                        now_epoch = time.time()
+                        with market_cache_lock:
+                            MARKET_DATA_CACHE[index_name] = reinit_df
+                            MARKET_LTP_CACHE[index_name] = float(reinit_df['close'].iloc[-1])
+                            MARKET_DATA_HEALTH[index_name]["last_success_ts"] = now_epoch
+                            MARKET_DATA_HEALTH[index_name]["last_ltp_ts"] = now_epoch
+                            MARKET_DATA_HEALTH[index_name]["consecutive_failures"] = 0
+                            MARKET_DATA_HEALTH[index_name]["last_error"] = None
+                        any_index_updated = True
+
                 df_5m_new = safe_yf_download(ticker, interval="5m", period="1d")
                 df_1m = safe_yf_download(ticker, interval="1m", period="1d")
 
                 live_ltp = None
-                if not df_1m.empty:
+                if df_1m is not None and not df_1m.empty:
                     if isinstance(df_1m.columns, pd.MultiIndex):
                         df_1m.columns = df_1m.columns.get_level_values(0)
-                    live_ltp = float(df_1m['Close'].iloc[-1])
+                    if "Close" in df_1m.columns and not df_1m["Close"].dropna().empty:
+                        live_ltp = float(df_1m["Close"].dropna().iloc[-1])
+
+                fetch_succeeded = (df_5m_new is not None and not df_5m_new.empty) or (live_ltp is not None)
 
                 with market_cache_lock:
                     current_df = MARKET_DATA_CACHE[index_name]
+                    now_epoch = time.time()
 
                     # Process 5m candles update
-                    if not df_5m_new.empty:
+                    if df_5m_new is not None and not df_5m_new.empty:
                         if isinstance(df_5m_new.columns, pd.MultiIndex):
                             df_5m_new.columns = df_5m_new.columns.get_level_values(0)
                         df_5m_new = df_5m_new[['Open', 'High', 'Low', 'Close', 'Volume']].copy()
@@ -440,28 +558,44 @@ def _market_data_engine_loop():
                                 for idx, row in new_candles.iterrows():
                                     last_ema5 = current_df['EMA5'].iloc[-1]
                                     new_ema5  = (row['close'] * k5) + (last_ema5 * (1 - k5))
-                                    
+
                                     if 'EMA21' in current_df.columns:
                                         last_ema21 = current_df['EMA21'].iloc[-1]
                                         new_ema21 = (row['close'] * k21) + (last_ema21 * (1 - k21))
                                     else:
                                         new_ema21 = row['close']
-                                        
+
                                     row = row.copy()
                                     row['EMA5'] = new_ema5
                                     row['EMA21'] = new_ema21
                                     current_df.loc[idx] = row
                                 MARKET_DATA_CACHE[index_name] = current_df
                                 _yf_last_valid[ticker] = current_df
+                                MARKET_DATA_HEALTH[index_name]["last_candle_ts"] = current_df['timestamp_ist'].iloc[-1]
 
                     if live_ltp is not None:
                         MARKET_LTP_CACHE[index_name] = live_ltp
+                        MARKET_DATA_HEALTH[index_name]["last_ltp_ts"] = now_epoch
                     elif MARKET_LTP_CACHE[index_name] is None and current_df is not None and not current_df.empty:
                         MARKET_LTP_CACHE[index_name] = float(current_df['close'].iloc[-1])
 
-            # Update cache timestamp
+                    if fetch_succeeded:
+                        MARKET_DATA_HEALTH[index_name]["last_success_ts"] = now_epoch
+                        MARKET_DATA_HEALTH[index_name]["consecutive_failures"] = 0
+                        MARKET_DATA_HEALTH[index_name]["last_error"] = None
+                        any_index_updated = True
+                    else:
+                        MARKET_DATA_HEALTH[index_name]["consecutive_failures"] += 1
+                        MARKET_DATA_HEALTH[index_name]["last_error"] = "Empty 5m and 1m data from yfinance"
+                        logging.warning(
+                            f"[MARKET ENGINE STALE] {index_name} fetch returned no data "
+                            f"(consecutive_failures={MARKET_DATA_HEALTH[index_name]['consecutive_failures']})"
+                        )
+
+            # Update cache timestamp ONLY when at least one active index succeeded
             with market_cache_lock:
-                MARKET_DATA_CACHE["updated_at"] = datetime.datetime.now()
+                if any_index_updated:
+                    MARKET_DATA_CACHE["updated_at"] = datetime.datetime.now()
                 nifty_rows = len(MARKET_DATA_CACHE["NIFTY"]) if MARKET_DATA_CACHE["NIFTY"] is not None else 0
                 banknifty_rows = len(MARKET_DATA_CACHE["BANKNIFTY"]) if MARKET_DATA_CACHE["BANKNIFTY"] is not None else 0
 
@@ -469,7 +603,7 @@ def _market_data_engine_loop():
                 f"[MARKET CACHE UPDATE]\n\n"
                 f"NIFTY Rows: {nifty_rows}\n\n"
                 f"BANKNIFTY Rows: {banknifty_rows}\n\n"
-                f"Updated: {MARKET_DATA_CACHE['updated_at']}"
+                f"Updated: {MARKET_DATA_CACHE['updated_at']} | FreshData: {any_index_updated}"
             )
 
             # Central strategy check
@@ -635,6 +769,11 @@ def _market_data_engine_loop():
                                                 trigger_signal = strategy_three.check_confirmation_pe(open_price, high_price, ema_val)
                                                 
                                             if trigger_signal:
+                                                data_fresh, fresh_reason = is_market_data_fresh(index_name)
+                                                if not data_fresh:
+                                                    broadcast_strategy_three_log(f"⚠️ Skipped Strategy Three entry — stale market data ({fresh_reason})")
+                                                    reset_strategy_three_state(index_name, opt_type)
+                                                    continue
                                                 step = 50 if index_name == "NIFTY" else 100
                                                 atm_strike = round(live_ltp / step) * step
                                                 opt_tok, opt_sym, option_ltp = order_manager.select_atm_option(
@@ -642,6 +781,13 @@ def _market_data_engine_loop():
                                                     index_ltp=live_ltp,
                                                     index_name=index_name,
                                                     option_type=opt_type
+                                                )
+                                                rev_type = "PE" if opt_type == "CE" else "CE"
+                                                rev_tok, rev_sym, rev_ltp = order_manager.select_atm_option(
+                                                    user_id=user_id,
+                                                    index_ltp=live_ltp,
+                                                    index_name=index_name,
+                                                    option_type=rev_type
                                                 )
                                                 
                                                 if opt_tok and option_ltp is not None:
@@ -668,6 +814,10 @@ def _market_data_engine_loop():
                                                             "timestamp": time.time(),
                                                             "opt_tok": opt_tok,
                                                             "opt_sym": opt_sym,
+                                                            "options": {
+                                                                opt_type: {"opt_tok": opt_tok, "opt_sym": opt_sym, "option_ltp": option_ltp},
+                                                                rev_type: {"opt_tok": rev_tok, "opt_sym": rev_sym, "option_ltp": rev_ltp},
+                                                            },
                                                             "setup_low": state["setup_low"],
                                                             "setup_high": state["setup_high"],
                                                             "setup_ema": state["setup_ema"],
@@ -806,11 +956,17 @@ def _update_shared_setup_and_signals(
 
         if setup and live_ltp is not None:
             if live_ltp < setup['low']:
+                data_fresh, fresh_reason = is_market_data_fresh(index_name)
+                if not data_fresh:
+                    logging.warning(f"[STALE DATA PROTECTION] Blocked {index_name} {strategy} entry signal: {fresh_reason}")
+                    return
+
                 logging.info(f"[MARKET ENGINE] Breakdown triggered for {index_name} {strategy} at {live_ltp:.2f}")
 
-                # ── Central Instrument Selection ───────────────────
+                # ── Central Instrument Selection (PE for Buyer, CE for Seller) ──
                 import order_manager
                 opt_tok, opt_sym, option_ltp = None, None, None
+                ce_tok, ce_sym, ce_ltp = None, None, None
                 user_id = order_manager._get_any_active_user_id()
                 if user_id:
                     opt_tok, opt_sym, option_ltp = order_manager.select_atm_option(
@@ -819,9 +975,15 @@ def _update_shared_setup_and_signals(
                         index_name=index_name,
                         option_type="PE"
                     )
+                    ce_tok, ce_sym, ce_ltp = order_manager.select_atm_option(
+                        user_id=user_id,
+                        index_ltp=live_ltp,
+                        index_name=index_name,
+                        option_type="CE"
+                    )
 
-                if opt_tok:
-                    logging.info(f"[MARKET ENGINE] Central instrument selected: {opt_sym} (token={opt_tok})")
+                if opt_tok or ce_tok:
+                    logging.info(f"[MARKET ENGINE] Central instruments selected: PE={opt_sym}({opt_tok}), CE={ce_sym}({ce_tok})")
                 else:
                     logging.error(f"[MARKET ENGINE] Central instrument selection FAILED for {index_name} {strategy}")
 
@@ -834,7 +996,11 @@ def _update_shared_setup_and_signals(
                     "setup": setup,
                     "opt_tok": opt_tok,
                     "opt_sym": opt_sym,
-                    "option_ltp": option_ltp
+                    "option_ltp": option_ltp,
+                    "options": {
+                        "PE": {"opt_tok": opt_tok, "opt_sym": opt_sym, "option_ltp": option_ltp},
+                        "CE": {"opt_tok": ce_tok, "opt_sym": ce_sym, "option_ltp": ce_ltp},
+                    },
                 }
                 # Clear the setup once triggered
                 SHARED_SETUPS[index_name][strategy] = None
@@ -844,19 +1010,37 @@ def safe_yf_download(
     ticker: str,
     interval: str,
     period: str,
-    retries: int = 3,
-    delay: int = 2,
+    retries: int = 2,
+    delay: int = 1,
+    timeout: int = 10,
 ) -> pd.DataFrame:
     """
-    Wrapper around yf.download that retries on empty responses.
-
-    Returns the first non-empty DataFrame within *retries* attempts.
-    If every attempt returns an empty frame, returns an empty DataFrame
-    (caller decides whether to fall back to cached data).
+    Wrapper around yf.download with explicit request timeout, hard future timeout,
+    and bounded retries so an external stall can never hang the market-data engine.
     """
+    def _do_download():
+        try:
+            return yf.download(
+                ticker,
+                interval=interval,
+                period=period,
+                progress=False,
+                timeout=timeout,
+            )
+        except TypeError:
+            # Fallback if an older/mocked yf.download doesn't accept `timeout`
+            return yf.download(ticker, interval=interval, period=period, progress=False)
+
     for attempt in range(1, retries + 1):
         try:
-            df = yf.download(ticker, interval=interval, period=period, progress=False)
+            future = _YF_EXECUTOR.submit(_do_download)
+            df = future.result(timeout=timeout + 3)
+        except FuturesTimeoutError:
+            logging.warning(
+                f"[YFINANCE TIMEOUT] Ticker={ticker} interval={interval} "
+                f"attempt={attempt}/{retries} exceeded {timeout + 3}s"
+            )
+            df = pd.DataFrame()
         except Exception as exc:
             logging.warning(
                 f"[YFINANCE RETRY]\n"
@@ -866,7 +1050,7 @@ def safe_yf_download(
             )
             df = pd.DataFrame()
 
-        if not df.empty:
+        if df is not None and not df.empty:
             logging.info(
                 f"[YFINANCE SUCCESS]\n"
                 f"Ticker: {ticker}\n"
@@ -874,7 +1058,6 @@ def safe_yf_download(
             )
             return df
 
-        # Empty response – log and decide whether to retry
         if attempt < retries:
             logging.warning(
                 f"[YFINANCE RETRY]\n"
@@ -887,7 +1070,7 @@ def safe_yf_download(
                 f"[YFINANCE FAILED]\n"
                 f"Ticker: {ticker}\n"
                 f"Attempts: {retries}\n"
-                f"Reason: Empty dataframe after retries"
+                f"Reason: Empty or timed-out dataframe after retries"
             )
 
     return pd.DataFrame()

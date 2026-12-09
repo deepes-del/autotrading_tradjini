@@ -21,12 +21,16 @@ from session_manager import (
     has_session,
     can_attempt_login,
     record_login_attempt,
+    get_user_trading_mode,
+    set_user_trading_mode,
+    normalize_trading_mode,
 )
 import os
+import time
 import logging
 import threading
 from datetime import datetime, timezone
-from supabase_client import supabase
+from supabase_client import supabase, supabase_retry, safe_write_row
 
 # Suppress noisy access logs for the /logs polling endpoint
 logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
@@ -83,10 +87,15 @@ class BotConfig(BaseModel):
     session_token: str
     strategy: str = "strategy_one"
     mode: str = "default"
+    trading_mode: str | None = None
     sl: int = 25
     target: int = 50
     index: str = "NIFTY"
     lots: int = 1
+
+class TradingModeRequest(BaseModel):
+    session_token: str
+    trading_mode: str
 
 class StopBotRequest(BaseModel):
     session_token: str
@@ -389,8 +398,7 @@ def bot_status(session_token: str):
     # 2. Fetch broker session from broker_sessions
     session = get_user_session(user_id)
 
-    # 3. Fetch bot_running state
-    from supabase_client import supabase_retry
+    # 3. Fetch bot_running state and persisted trading_mode
     res = supabase_retry(
         lambda: supabase.table("users").select("bot_running").eq("user_id", user_id).execute()
     )
@@ -398,38 +406,75 @@ def bot_status(session_token: str):
     if res and res.data:
         bot_running = res.data[0].get("bot_running", False)
 
+    trading_mode = get_user_trading_mode(user_id)
+    import broker_sync
+    sync_status = broker_sync.get_user_sync_status(user_id)
+
     if session:
         return {
-            "status": "connected", 
-            "bot_running": bot_running, 
-            "client_id": session.get("client_id", "Unknown")
+            "status": "connected",
+            "bot_running": bot_running,
+            "client_id": session.get("client_id", "Unknown"),
+            "trading_mode": trading_mode,
+            "sync_status": sync_status,
         }
-    
-    return {"status": "disconnected", "bot_running": bot_running}
+
+    return {
+        "status": "disconnected",
+        "bot_running": bot_running,
+        "trading_mode": trading_mode,
+        "sync_status": sync_status,
+    }
 
 @app.post("/start-bot")
 def start_bot_api(config: BotConfig):
     from main import start_bot
+    import broker_sync
 
     user_id = validate_app_session(config.session_token)
     if not user_id:
         return {"error": "Invalid platform session"}
-    
+
     # Check if approved
     try:
         user_res = supabase.table("users").select("status").eq("user_id", user_id).execute()
         if not user_res.data or user_res.data[0]["status"] != "approved":
             return {"error": "User is not approved by admin. Cannot start bot."}
-    except Exception as e:
+    except Exception:
         return {"error": "Failed to verify user status"}
 
     if not has_session(user_id):
         return {"error": "Broker not connected. Call /connect-broker first."}
 
+    trading_mode = (
+        set_user_trading_mode(user_id, config.trading_mode)
+        if config.trading_mode
+        else get_user_trading_mode(user_id)
+    )
+
+    # Reconcile any existing open trades before starting so we recover rather than duplicate
+    recovered_active = None
+    try:
+        broker_sync.reconcile_user_trades(user_id)
+        open_res = supabase_retry(
+            lambda: supabase.table("broker_trades")
+            .select("*")
+            .eq("user_id", user_id)
+            .eq("status", "OPEN")
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+        if open_res and open_res.data:
+            recovered_active = broker_sync.build_active_trade_from_db_row(user_id, open_res.data[0])
+    except Exception as exc:
+        logging.warning(f"[START BOT] Pre-start reconcile warning for {user_id}: {exc}")
+
     user_config = {
         "user_id": user_id,
         "strategy": config.strategy,
         "mode": config.mode,
+        "trading_mode": trading_mode,
         "sl": config.sl,
         "target": config.target,
         "index": config.index,
@@ -445,10 +490,10 @@ def start_bot_api(config: BotConfig):
     # Synchronously update bot status to True in DB and cache BEFORE starting the thread
     update_bot_status(user_id, True)
 
-    started = start_bot(user_id, user_config)
+    started = start_bot(user_id, user_config, recovered_active_trade=recovered_active)
 
     if started:
-        return {"status": "Bot started", "user_id": user_id}
+        return {"status": "Bot started", "user_id": user_id, "trading_mode": trading_mode}
     else:
         # Revert status if bot failed to start
         update_bot_status(user_id, False)
@@ -472,29 +517,60 @@ def stop_bot_api(req: StopBotRequest):
 
 
 # ──────────────────────────────────────────────────────────────
-# Bot Config Persistence
+# Trading Mode (BUYER / SELLER) & Bot Config Persistence
 # ──────────────────────────────────────────────────────────────
+
+@app.get("/api/trading-mode")
+def get_trading_mode_api(session_token: str):
+    user_id = validate_app_session(session_token)
+    if not user_id:
+        return {"error": "Invalid session"}
+    return {"status": "success", "trading_mode": get_user_trading_mode(user_id)}
+
+
+@app.post("/api/trading-mode")
+def save_trading_mode_api(req: TradingModeRequest):
+    user_id = validate_app_session(req.session_token)
+    if not user_id:
+        return {"error": "Invalid session"}
+    mode = set_user_trading_mode(user_id, req.trading_mode)
+    # Also update live bot config if running
+    from main import running_bots, bot_lock
+    with bot_lock:
+        if user_id in running_bots:
+            running_bots[user_id]["config"]["trading_mode"] = mode
+    return {"status": "success", "trading_mode": mode}
+
 
 @app.post("/api/bot-config/save")
 def save_bot_config(config: BotConfig):
     user_id = validate_app_session(config.session_token)
     if not user_id:
         return {"error": "Invalid session"}
-    
+
     try:
+        trading_mode = (
+            set_user_trading_mode(user_id, config.trading_mode)
+            if config.trading_mode
+            else get_user_trading_mode(user_id)
+        )
         data = {
             "user_id": user_id,
             "index_name": config.index,
             "strategy_name": config.strategy,
             "mode": config.mode,
+            "trading_mode": trading_mode,
             "sl_points": config.sl,
             "target_points": config.target,
             "lots": config.lots,
             "updated_at": datetime.now(timezone.utc).isoformat()
         }
-        # Upsert based on user_id and index_name
-        res = supabase.table("bot_configs").upsert(data, on_conflict="user_id,index_name").execute()
-        return {"status": "success", "message": "Bot configuration saved."}
+        safe_write_row(
+            "bot_configs",
+            lambda p: supabase.table("bot_configs").upsert(p, on_conflict="user_id,index_name").execute(),
+            data,
+        )
+        return {"status": "success", "message": "Bot configuration saved.", "trading_mode": trading_mode}
     except Exception as e:
         logging.error(f"[BOT_CONFIG] Save error: {e}")
         return {"error": str(e)}
@@ -504,15 +580,172 @@ def get_bot_config(session_token: str, index: str):
     user_id = validate_app_session(session_token)
     if not user_id:
         return {"error": "Invalid session"}
-    
+
     try:
+        trading_mode = get_user_trading_mode(user_id)
         res = supabase.table("bot_configs").select("*").eq("user_id", user_id).eq("index_name", index).execute()
         if res.data:
-            return {"status": "success", "config": res.data[0]}
-        return {"status": "not_found"}
+            cfg = dict(res.data[0])
+            cfg["trading_mode"] = normalize_trading_mode(cfg.get("trading_mode") or trading_mode)
+            return {"status": "success", "config": cfg, "trading_mode": trading_mode}
+        return {"status": "not_found", "trading_mode": trading_mode}
     except Exception as e:
         logging.error(f"[BOT_CONFIG] Fetch error: {e}")
         return {"error": str(e)}
+
+
+# ──────────────────────────────────────────────────────────────
+# Live User Trades & Broker Synchronization API (user_id isolated)
+# ──────────────────────────────────────────────────────────────
+
+@app.post("/api/trades/sync")
+def sync_user_trades_api(req: StopBotRequest):
+    user_id = validate_app_session(req.session_token)
+    if not user_id:
+        return {"error": "Invalid platform session"}
+    import broker_sync
+    res = broker_sync.reconcile_user_trades(user_id)
+    return {
+        "status": "success" if res.get("ok") else "error",
+        "sync_status": broker_sync.get_user_sync_status(user_id),
+        "result": res,
+    }
+
+
+@app.get("/api/trades")
+def get_user_trades_api(session_token: str, sync: bool = True):
+    """
+    Return the authenticated user's open trades and trade history (strictly isolated by user_id).
+    Reconciles against Tradejini when needed so manual/partial exits reflect immediately.
+    """
+    user_id = validate_app_session(session_token)
+    if not user_id:
+        return {"error": "Invalid platform session"}
+
+    import broker_sync
+    import data_fetcher
+
+    sync_status = broker_sync.get_user_sync_status(user_id)
+    if sync and (time.time() - float(sync_status.get("last_sync_epoch") or 0.0)) >= 2.5:
+        broker_sync.reconcile_user_trades(user_id)
+        sync_status = broker_sync.get_user_sync_status(user_id)
+
+    try:
+        res = supabase_retry(
+            lambda: supabase.table("broker_trades")
+            .select("*")
+            .eq("user_id", user_id)
+            .order("created_at", desc=True)
+            .limit(100)
+            .execute()
+        )
+        rows = res.data or []
+    except Exception as exc:
+        logging.error(f"[TRADES API] Failed querying broker_trades for {user_id}: {exc}")
+        return {"error": f"Database error: {exc}"}
+
+    open_trades = []
+    trade_history = []
+    total_realized_pnl = 0.0
+    total_unrealized_pnl = 0.0
+
+    for raw_t in rows:
+        t = dict(raw_t)
+        status_up = str(t.get("status") or "OPEN").upper()
+        entry_side = str(t.get("entry_side") or t.get("side") or "BUY").upper()
+        trading_mode = normalize_trading_mode(t.get("trading_mode") or ("SELLER" if entry_side == "SELL" else "BUYER"))
+        exit_side = str(t.get("exit_side") or ("BUY" if entry_side == "SELL" else "SELL")).upper()
+        orig_qty = int(t.get("qty") or 0)
+        entry_qty = int(t.get("executed_entry_qty") or orig_qty)
+        raw_exit_qty = t.get("executed_exit_qty")
+        exit_reason_up = str(t.get("exit_reason") or "").upper()
+        if raw_exit_qty is not None and (int(raw_exit_qty) > 0 or status_up == "OPEN" or exit_reason_up == "ENTRY_REJECTED"):
+            exit_qty = int(raw_exit_qty)
+        elif status_up == "CLOSED" and (t.get("exit_price") is not None or t.get("closed_at") is not None):
+            exit_qty = entry_qty
+        else:
+            exit_qty = 0
+        rem_qty = int(t.get("remaining_qty")) if t.get("remaining_qty") is not None else (0 if status_up == "CLOSED" else max(0, entry_qty - exit_qty))
+        entry_price = float(t.get("executed_price") or 0.0)
+        exit_price = float(t["exit_price"]) if t.get("exit_price") is not None else None
+        is_seller = (trading_mode == "SELLER") or (entry_side == "SELL")
+
+        # Realized P&L
+        if t.get("realized_pnl") is not None and (float(t["realized_pnl"]) != 0.0 or status_up == "CLOSED" or exit_qty > 0):
+            realized_pnl = float(t["realized_pnl"])
+        elif exit_price is not None and exit_qty > 0:
+            realized_pnl = round(((entry_price - exit_price) if is_seller else (exit_price - entry_price)) * exit_qty, 2)
+        else:
+            realized_pnl = 0.0
+
+        # Live LTP & Unrealized P&L for open trades
+        current_ltp = None
+        unrealized_pnl = float(t.get("unrealized_pnl") or 0.0)
+        if status_up == "OPEN" and rem_qty > 0:
+            sym_id = t.get("sym_id") or broker_sync._resolve_sym_id(t.get("symbol"), None)
+            if sym_id:
+                try:
+                    ltp_val = data_fetcher.get_ltp(user_id, "NFO", t.get("symbol", ""), str(sym_id))
+                    if ltp_val is not None:
+                        current_ltp = float(ltp_val)
+                        unrealized_pnl = round(
+                            ((entry_price - current_ltp) if is_seller else (current_ltp - entry_price)) * rem_qty,
+                            2,
+                        )
+                except Exception:
+                    pass
+
+        normalized = {
+            **t,
+            "trading_mode": trading_mode,
+            "entry_side": entry_side,
+            "exit_side": exit_side,
+            "original_qty": orig_qty,
+            "executed_entry_qty": entry_qty,
+            "executed_exit_qty": exit_qty,
+            "remaining_qty": rem_qty,
+            "current_ltp": current_ltp,
+            "realized_pnl": round(realized_pnl, 2),
+            "unrealized_pnl": round(unrealized_pnl, 2) if status_up == "OPEN" else 0.0,
+            "exit_reason": t.get("exit_reason") or ("CLOSED" if status_up == "CLOSED" else None),
+        }
+
+        if status_up == "OPEN":
+            open_trades.append(normalized)
+            total_unrealized_pnl += normalized["unrealized_pnl"]
+            total_realized_pnl += normalized["realized_pnl"]
+        else:
+            trade_history.append(normalized)
+            total_realized_pnl += normalized["realized_pnl"]
+
+    return {
+        "status": "success",
+        "user_id": user_id,
+        "trading_mode": get_user_trading_mode(user_id),
+        "open_trades": open_trades,
+        "trade_history": trade_history,
+        "summary": {
+            "open_count": len(open_trades),
+            "closed_count": len(trade_history),
+            "total_realized_pnl": round(total_realized_pnl, 2),
+            "total_unrealized_pnl": round(total_unrealized_pnl, 2),
+        },
+        "sync_status": sync_status,
+        "market_health": data_fetcher.get_market_data_health(),
+    }
+
+
+@app.get("/api/market-health")
+def market_health_api(session_token: str):
+    user_id = validate_app_session(session_token)
+    if not user_id:
+        return {"error": "Invalid session"}
+    import data_fetcher
+    import broker_sync
+    return {
+        "market_health": data_fetcher.get_market_data_health(),
+        "sync_status": broker_sync.get_user_sync_status(user_id),
+    }
 
 
 # ──────────────────────────────────────────────────────────────
@@ -587,10 +820,12 @@ def admin_dashboard(admin_token: str):
             u["token_created_at"] = session_info.get("token_created_at")
 
             # Add active bot info
+            u["trading_mode"] = get_user_trading_mode(u_id)
             if u_id in running_bots:
                 cfg = running_bots[u_id].get("config", {})
                 u["active_strategy"] = cfg.get("strategy")
                 u["active_mode"] = cfg.get("mode")
+                u["active_trading_mode"] = cfg.get("trading_mode", u["trading_mode"])
                 u["active_sl"] = cfg.get("sl")
                 u["active_target"] = cfg.get("target")
                 u["active_index"] = cfg.get("index")
@@ -624,13 +859,33 @@ def admin_start_bot(req: AdminActionReq):
         return {"error": "Unauthorized"}
     
     from main import start_bot
+    import broker_sync
     if not has_session(req.user_id):
         return {"error": "Broker not connected for this user"}
+
+    trading_mode = get_user_trading_mode(req.user_id)
+    recovered_active = None
+    try:
+        broker_sync.reconcile_user_trades(req.user_id)
+        open_res = supabase_retry(
+            lambda: supabase.table("broker_trades")
+            .select("*")
+            .eq("user_id", req.user_id)
+            .eq("status", "OPEN")
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+        if open_res and open_res.data:
+            recovered_active = broker_sync.build_active_trade_from_db_row(req.user_id, open_res.data[0])
+    except Exception:
+        pass
 
     user_config = {
         "user_id": req.user_id,
         "strategy": "strategy_one",
         "mode": "default",
+        "trading_mode": trading_mode,
         "sl": 25,
         "target": 50,
         "index": "NIFTY",
@@ -642,7 +897,7 @@ def admin_start_bot(req: AdminActionReq):
     # Synchronously update bot status to True in DB and cache BEFORE starting the thread
     update_bot_status(req.user_id, True)
 
-    started = start_bot(req.user_id, user_config)
+    started = start_bot(req.user_id, user_config, recovered_active_trade=recovered_active)
     if started:
         return {"status": f"Bot started for {req.user_id}"}
     else:
@@ -853,10 +1108,7 @@ def admin_broker_trades(
     try:
         query = (
             supabase.table("broker_trades")
-            .select(
-                "id, strategy_trade_id, symbol, side, qty, executed_price, exit_price, "
-                "sl, target, status, broker_order_id, created_at, closed_at"
-            )
+            .select("*")
             .eq("user_id", user_id)
             .order("created_at", desc=True)
         )
@@ -999,10 +1251,16 @@ def startup_event():
     build_instrument_map(force=True)
 
     # 2. Start the daily scheduler thread
-    scheduler_thread = threading.Thread(target=_daily_instrument_scheduler, daemon=True)
+    scheduler_thread = threading.Thread(target=_daily_instrument_scheduler, daemon=True, name="instrument-scheduler")
     scheduler_thread.start()
 
     # 3. Start the Central Market Data Engine
     from data_fetcher import start_market_data_engine
     start_market_data_engine()
+
+    # 4. Start the independent Broker Synchronization Engine & recover open trades/bots
+    import broker_sync
+    broker_sync.start_broker_sync_engine()
+    recovery_thread = threading.Thread(target=broker_sync.recover_state_on_startup, daemon=True, name="startup-recovery")
+    recovery_thread.start()
 
