@@ -825,7 +825,6 @@
       <div class="health-bar">
         <div class="health-pills">
           <span class="pill" id="sync-pill">Sync: Checking…</span>
-          <span class="pill" id="market-pill">Market: Checking…</span>
         </div>
         <span style="color:#64748b;font-size:.74rem" id="last-sync-time">—</span>
       </div>
@@ -1388,9 +1387,8 @@
         const data = await res.json();
         if (data.status !== 'success') return;
 
-        // Sync & Market Health indicators
+        // Sync status indicator (no index real-time price polling/display)
         const syncPill = document.getElementById('sync-pill');
-        const marketPill = document.getElementById('market-pill');
         const lastSyncEl = document.getElementById('last-sync-time');
         const ss = data.sync_status || {};
         if (syncPill) {
@@ -1406,13 +1404,6 @@
           lastSyncEl.textContent = ss.last_synced_at
             ? `Last synced: ${new Date(ss.last_synced_at).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false })}`
             : 'Not synced yet';
-        }
-        const selectedIdx = document.getElementById('index')?.value || 'NIFTY';
-        const mh = (data.market_health || {})[selectedIdx] || {};
-        if (marketPill) {
-          const ltpStr = mh.ltp != null ? `${Number(mh.ltp).toFixed(2)}` : '—';
-          marketPill.className = 'pill ' + (mh.fresh ? 'pill-ok' : 'pill-warn');
-          marketPill.textContent = `${selectedIdx}: ${ltpStr} (${mh.fresh ? 'Fresh' : (mh.reason || 'Idle')})`;
         }
 
         // Summary KPIs
@@ -1496,7 +1487,7 @@
         console.error('Fetch trades failed', e);
       }
     }
-    setInterval(() => fetchTrades(false), 4000);
+    setInterval(() => fetchTrades(false), 30000);
 
     // ── Live logs ───────────────────────────────────────────────
     let lastLogCount = 0;

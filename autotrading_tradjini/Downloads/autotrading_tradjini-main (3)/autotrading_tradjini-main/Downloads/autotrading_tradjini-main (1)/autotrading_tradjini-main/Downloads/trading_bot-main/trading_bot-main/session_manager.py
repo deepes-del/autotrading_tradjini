@@ -63,6 +63,19 @@ def record_login_attempt(user_id: str) -> None:
         _last_login_attempt[user_id] = time.time()
 
 
+def clear_login_failure_state(user_id: str) -> None:
+    """Clear previous failure/cooldown state (e.g. after manual login or admin approval)."""
+    with _rate_lock:
+        _last_login_attempt.pop(user_id, None)
+    _auto_login_last_result.pop(user_id, None)
+
+
+def evict_user_session_cache(user_id: str) -> None:
+    """Immediately drop in-memory cached broker session for user_id."""
+    with _session_cache_lock:
+        SESSION_CACHE.pop(user_id, None)
+
+
 # ── Broker session CRUD ───────────────────────────────────────────────────────
 
 def create_user_session(
@@ -118,10 +131,14 @@ def create_user_session(
 
 def get_user_session(user_id: str) -> dict | None:
     """
-    Retrieve the active broker session — checks SESSION_CACHE first,
-    then falls back to Supabase (with retry).
+    Retrieve the active broker session — checks account approval first,
+    then SESSION_CACHE, then falls back to Supabase (with retry).
     Returns {api_key, access_token, client_id} or None.
     """
+    if not is_account_approved(user_id):
+        evict_user_session_cache(user_id)
+        return None
+
     now = time.time()
 
     # ── Check in-memory cache ─────────────────────────────────
@@ -235,6 +252,14 @@ def attempt_broker_auto_login(user_id: str) -> bool:
 
     user_lock = _get_auto_login_lock(user_id)
     with user_lock:
+        acct_status = get_account_status(user_id, force_refresh=True)
+        if acct_status != "approved":
+            evict_user_session_cache(user_id)
+            logging.warning(
+                f"[AUTO LOGIN BLOCKED] Account status is '{acct_status}' for user {user_id} — skipping broker login."
+            )
+            return False
+
         now = time.time()
         last_info = _auto_login_last_result.get(user_id)
         if last_info:
@@ -243,6 +268,12 @@ def attempt_broker_auto_login(user_id: str) -> bool:
                 # Another thread just refreshed the token moments ago
                 if get_user_session(user_id) is not None:
                     return True
+            elif not last_info.get("ok") and last_info.get("exhausted"):
+                logging.warning(
+                    f"[AUTO LOGIN STOPPED] Auto-login exhausted for {user_id} "
+                    f"(last failure {age:.1f}s ago) — waiting for manual login or admin re-approval."
+                )
+                return False
             elif not last_info.get("ok") and age < AUTO_LOGIN_COOLDOWN_SECONDS:
                 logging.warning(
                     f"[AUTO LOGIN COOLDOWN] Skipping auto-login for {user_id} "
@@ -262,7 +293,7 @@ def attempt_broker_auto_login(user_id: str) -> bool:
                     f"Reason:\n"
                     f"Broker configuration missing"
                 )
-                _auto_login_last_result[user_id] = {"ok": False, "ts": time.time()}
+                _auto_login_last_result[user_id] = {"ok": False, "ts": time.time(), "exhausted": True}
                 _disable_trading(user_id)
                 return False
 
@@ -301,7 +332,7 @@ def attempt_broker_auto_login(user_id: str) -> bool:
                     f"Reason:\n"
                     f"{name_map[missing[0]]} missing"
                 )
-                _auto_login_last_result[user_id] = {"ok": False, "ts": time.time()}
+                _auto_login_last_result[user_id] = {"ok": False, "ts": time.time(), "exhausted": True}
                 _disable_trading(user_id)
                 return False
 
@@ -317,12 +348,18 @@ def attempt_broker_auto_login(user_id: str) -> bool:
 
             print(f"[AUTO LOGIN]\nUser: {user_id}\nUsing Stored Broker Credentials", flush=True)
 
-            # Login (single attempt)
-            token, err_msg, is_blocked = login_tradejini(api_key, client_id, trading_pin, totp_secret)
+            # Login (max 3 attempts for network/5xx, 0 retries for 401/4xx/block)
+            token, err_msg, is_blocked = login_tradejini(
+                api_key,
+                client_id,
+                trading_pin,
+                totp_secret,
+                should_continue_fn=lambda: is_account_approved(user_id, force_refresh=True),
+            )
 
             if is_blocked:
                 logging.critical(f"[AUTO LOGIN BLOCKED] Account blocked for User: {user_id} | Reason: {err_msg}")
-                _auto_login_last_result[user_id] = {"ok": False, "ts": time.time()}
+                _auto_login_last_result[user_id] = {"ok": False, "ts": time.time(), "exhausted": True}
                 _disable_trading(user_id)
                 return False
 
@@ -333,18 +370,19 @@ def attempt_broker_auto_login(user_id: str) -> bool:
                     f"Reason:\n"
                     f"{err_msg or 'Unknown login error'}"
                 )
-                _auto_login_last_result[user_id] = {"ok": False, "ts": time.time()}
+                _auto_login_last_result[user_id] = {"ok": False, "ts": time.time(), "exhausted": True}
                 _disable_trading(user_id)
                 return False
 
-            # Invalidate stale cache entry
+            # Invalidate stale cache entry and clear prior failure state
             with _session_cache_lock:
                 SESSION_CACHE.pop(user_id, None)
+            clear_login_failure_state(user_id)
 
             # Save session
             normalized_client_id = client_id.strip().upper()
             create_user_session(user_id, api_key.strip(), normalized_client_id, token)
-            _auto_login_last_result[user_id] = {"ok": True, "ts": time.time()}
+            _auto_login_last_result[user_id] = {"ok": True, "ts": time.time(), "exhausted": False}
 
             logging.info(
                 f"[SESSION REFRESH SUCCESS]\n\n"
@@ -362,9 +400,31 @@ def attempt_broker_auto_login(user_id: str) -> bool:
                 f"Reason:\n"
                 f"{exc}"
             )
-            _auto_login_last_result[user_id] = {"ok": False, "ts": time.time()}
+            _auto_login_last_result[user_id] = {"ok": False, "ts": time.time(), "exhausted": True}
             _disable_trading(user_id)
             return False
+
+
+def trigger_broker_login_for_approved_user(user_id: str) -> bool:
+    """
+    Called when admin approves/unblocks an account:
+    clears prior login failure/cooldown state and initiates broker login
+    if no valid session exists and credentials are configured.
+    """
+    clear_login_failure_state(user_id)
+    if not is_account_approved(user_id, force_refresh=True):
+        return False
+    if get_user_session(user_id) is not None:
+        return True
+    try:
+        res = supabase_retry(
+            lambda: supabase.table("broker_configs").select("user_id").eq("user_id", user_id).limit(1).execute()
+        )
+        if not res or not res.data:
+            return False
+    except Exception:
+        return False
+    return attempt_broker_auto_login(user_id)
 
 
 def _disable_trading(user_id: str):
@@ -387,22 +447,87 @@ def _disable_trading(user_id: str):
 
 USER_STATUS_CACHE: dict[str, dict] = {}
 user_status_lock = threading.Lock()
+ACCOUNT_STATUS_CACHE_TTL = 10.0
 _status_sync_started = False
 _status_sync_lock = threading.Lock()
+
+
+def get_account_status(
+    user_id: str,
+    force_refresh: bool = False,
+    ttl: float = ACCOUNT_STATUS_CACHE_TTL,
+) -> str:
+    """
+    Centralized account-status validation.
+    Reads from a short-lived cache (10s) and refreshes from Supabase `users.status`.
+    Returns 'approved', 'pending', 'blocked', or 'unknown'.
+    """
+    if not user_id:
+        return "unknown"
+
+    now = time.time()
+    if not force_refresh:
+        with user_status_lock:
+            cached = USER_STATUS_CACHE.get(user_id)
+            if cached and (now - float(cached.get("_fetched_at", 0.0))) < ttl:
+                return str(cached.get("status") or "unknown").strip().lower()
+
+    try:
+        res = supabase_retry(
+            lambda: supabase.table("users")
+            .select("status, bot_running")
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+        )
+        if res and res.data:
+            row = res.data[0]
+            st = str(row.get("status") or "pending").strip().lower()
+            bot_running = bool(row.get("bot_running", False))
+            with user_status_lock:
+                USER_STATUS_CACHE[user_id] = {
+                    "status": st,
+                    "bot_running": bot_running,
+                    "local_update_time": USER_STATUS_CACHE.get(user_id, {}).get("local_update_time", 0.0),
+                    "_fetched_at": now,
+                }
+            return st
+        return "unknown"
+    except Exception as exc:
+        logging.warning(f"[ACCOUNT STATUS] Supabase check failed for {user_id}: {exc}")
+        with user_status_lock:
+            cached = USER_STATUS_CACHE.get(user_id)
+            if cached and cached.get("status"):
+                return str(cached["status"]).strip().lower()
+        return "unknown"
+
+
+def is_account_approved(user_id: str, force_refresh: bool = False) -> bool:
+    """Return True ONLY when the user's account status is 'approved'."""
+    return get_account_status(user_id, force_refresh=force_refresh) == "approved"
+
 
 def get_cached_user_status(user_id: str) -> dict | None:
     with user_status_lock:
         return USER_STATUS_CACHE.get(user_id)
 
+
 def update_cached_user_status(user_id: str, status: str | None = None, bot_running: bool | None = None) -> None:
+    now = time.time()
     with user_status_lock:
         if user_id not in USER_STATUS_CACHE:
-            USER_STATUS_CACHE[user_id] = {"status": "approved", "bot_running": False, "local_update_time": 0.0}
+            USER_STATUS_CACHE[user_id] = {
+                "status": "pending",
+                "bot_running": False,
+                "local_update_time": 0.0,
+                "_fetched_at": 0.0,
+            }
         if status is not None:
-            USER_STATUS_CACHE[user_id]["status"] = status
+            USER_STATUS_CACHE[user_id]["status"] = str(status).strip().lower()
         if bot_running is not None:
             USER_STATUS_CACHE[user_id]["bot_running"] = bot_running
-        USER_STATUS_CACHE[user_id]["local_update_time"] = time.time()
+        USER_STATUS_CACHE[user_id]["local_update_time"] = now
+        USER_STATUS_CACHE[user_id]["_fetched_at"] = now
 
 def start_user_status_sync_loop():
     global _status_sync_started
@@ -442,15 +567,19 @@ def _user_status_sync_loop():
                         if cached_val is not None:
                             # Only overwrite status and bot_running if no local update occurred in the last 15 seconds
                             if now - cached_val.get("local_update_time", 0.0) > 15.0:
-                                USER_STATUS_CACHE[uid]["status"] = db_val["status"]
+                                USER_STATUS_CACHE[uid]["status"] = str(db_val["status"] or "pending").strip().lower()
                                 USER_STATUS_CACHE[uid]["bot_running"] = db_val["bot_running"]
+                                USER_STATUS_CACHE[uid]["_fetched_at"] = now
                         else:
                             # New user
                             USER_STATUS_CACHE[uid] = {
-                                "status": db_val["status"],
+                                "status": str(db_val["status"] or "pending").strip().lower(),
                                 "bot_running": db_val["bot_running"],
-                                "local_update_time": 0.0
+                                "local_update_time": 0.0,
+                                "_fetched_at": now,
                             }
+                        if USER_STATUS_CACHE[uid]["status"] != "approved":
+                            evict_user_session_cache(uid)
         except Exception as e:
             logging.error(f"[USER_STATUS_SYNC] Error in user status sync: {e}")
         time.sleep(20)

@@ -27,12 +27,15 @@ Payload (application/x-www-form-urlencoded):
     twoFaTyp – "totp"
 """
 
+import time
 import requests
 import pyotp
 import logging
 
 BASE_URL       = "https://api.tradejini.com/v2"
 LOGIN_ENDPOINT = "/api-gw/oauth/individual-token-v2"
+MAX_TRANSIENT_LOGIN_ATTEMPTS = 3
+LOGIN_RETRY_BACKOFF_SECONDS = (1, 2)
 
 _BLOCK_PHRASES = (
     "blocked",
@@ -74,16 +77,15 @@ def login_tradejini(
     client_id: str,
     password: str,
     totp_secret: str,
+    should_continue_fn=None,
 ) -> tuple[str | None, str | None, bool]:
     """
     Authenticate a single user with Tradejini using their own API key.
 
-    Parameters
-    ----------
-    api_key     : User's own Tradejini developer API key
-    client_id   : Tradejini client / user ID
-    password    : Trading PIN
-    totp_secret : Base32 TOTP secret from the user's authenticator app
+    Retry policy:
+      - HTTP 401 Unauthorized or account block: stop immediately, do not retry.
+      - Network errors, timeouts, and HTTP 5xx: max 3 attempts with short backoff.
+      - Account status callback (should_continue_fn) checked before every attempt.
 
     Returns
     -------
@@ -113,94 +115,121 @@ def login_tradejini(
         f"api_key={_mask(api_key)}"
     )
 
-    # ── 2. ONE attempt only — no retries ─────────────────────────────────────
-    try:
-        totp = pyotp.TOTP(totp_secret).now()
-        logging.info(f"[TOTP_GENERATED] client={client_id} | (value not logged)")
-
-        payload = {
-            "userId":   client_id,
-            "password": password,   # Trading PIN — not logged
-            "twoFa":    totp,       # TOTP — fresh, not logged
-            "twoFaTyp": "totp",
-        }
-
-        response = requests.post(url, headers=headers, data=payload, timeout=15)
-
-        logging.info(
-            f"[BROKER_LOGIN_ATTEMPT] client={client_id} | "
-            f"http_status={response.status_code}"
-        )
-
-        # ── 3. Parse response ─────────────────────────────────────────────────
-        if response.ok:
+    last_err = "Login failed"
+    for attempt in range(1, MAX_TRANSIENT_LOGIN_ATTEMPTS + 1):
+        if should_continue_fn is not None:
             try:
-                data = response.json()
-            except Exception:
-                logging.error(
-                    f"[BROKER_LOGIN_FAILED] client={client_id} | non-JSON body"
-                )
-                return None, "Broker returned a non-JSON response", False
+                if not should_continue_fn():
+                    logging.warning(f"[BROKER_LOGIN_ABORTED] client={client_id} | account not approved")
+                    return None, "Account is not approved for broker login.", False
+            except Exception as exc:
+                logging.error(f"[BROKER_LOGIN_ABORTED] client={client_id} | status check failed: {exc}")
+                return None, "Account status verification failed.", False
 
-            # PRIMARY SUCCESS: access_token present
-            data_dict = data.get("data") if isinstance(data.get("data"), dict) else {}
-            token = (
-                data.get("access_token")
-                or data.get("accessToken")
-                or data.get("token")
-                or data_dict.get("access_token")
-                or data_dict.get("accessToken")
-                or data_dict.get("token")
+        try:
+            totp = pyotp.TOTP(totp_secret).now()
+            logging.info(f"[TOTP_GENERATED] client={client_id} | attempt={attempt}/{MAX_TRANSIENT_LOGIN_ATTEMPTS} | (value not logged)")
+
+            payload = {
+                "userId":   client_id,
+                "password": password,   # Trading PIN — not logged
+                "twoFa":    totp,       # TOTP — fresh, not logged
+                "twoFaTyp": "totp",
+            }
+
+            response = requests.post(url, headers=headers, data=payload, timeout=15)
+
+            logging.info(
+                f"[BROKER_LOGIN_ATTEMPT] client={client_id} | attempt={attempt} | "
+                f"http_status={response.status_code}"
             )
 
-            if token:
-                logging.info(
-                    f"[BROKER_LOGIN_SUCCESS] client={client_id} | "
-                    f"token_type={data.get('token_type', 'Bearer')} | "
-                    f"expires_in={data.get('expires_in', 'unknown')}s"
+            # ── 3. Parse response ─────────────────────────────────────────────
+            if response.ok:
+                try:
+                    data = response.json()
+                except Exception:
+                    logging.error(f"[BROKER_LOGIN_FAILED] client={client_id} | non-JSON body")
+                    return None, "Broker returned a non-JSON response", False
+
+                data_dict = data.get("data") if isinstance(data.get("data"), dict) else {}
+                token = (
+                    data.get("access_token")
+                    or data.get("accessToken")
+                    or data.get("token")
+                    or data_dict.get("access_token")
+                    or data_dict.get("accessToken")
+                    or data_dict.get("token")
                 )
-                return token, None, False
 
-            # No token — extract reason
-            raw_msg = (
-                data.get("msg")
-                or data.get("message")
-                or data.get("error_description")
-                or str(data)
-            )
+                if token:
+                    logging.info(
+                        f"[BROKER_LOGIN_SUCCESS] client={client_id} | "
+                        f"token_type={data.get('token_type', 'Bearer')} | "
+                        f"expires_in={data.get('expires_in', 'unknown')}s"
+                    )
+                    return token, None, False
 
-            if _is_block_error(raw_msg):
-                logging.critical(
-                    f"[LOGIN_BLOCKED] client={client_id} | reason={raw_msg}"
+                raw_msg = (
+                    data.get("msg")
+                    or data.get("message")
+                    or data.get("error_description")
+                    or str(data)
                 )
-                return None, f"Account temporarily blocked: {raw_msg}", True
 
-            logging.error(
-                f"[BROKER_LOGIN_FAILED] client={client_id} | "
-                f"no access_token | reason={raw_msg}"
-            )
-            return None, f"Broker returned no token: {raw_msg}", False
+                if _is_block_error(raw_msg):
+                    logging.critical(f"[LOGIN_BLOCKED] client={client_id} | reason={raw_msg}")
+                    return None, f"Account temporarily blocked: {raw_msg}", True
 
-        else:
+                logging.error(f"[BROKER_LOGIN_FAILED] client={client_id} | no access_token | reason={raw_msg}")
+                return None, f"Broker returned no token: {raw_msg}", False
+
             err_msg = _extract_error_msg(response)
 
             if _is_block_error(err_msg):
                 logging.critical(
-                    f"[LOGIN_BLOCKED] client={client_id} | "
-                    f"http={response.status_code} | reason={err_msg}"
+                    f"[LOGIN_BLOCKED] client={client_id} | http={response.status_code} | reason={err_msg}"
                 )
                 return None, f"Account temporarily blocked: {err_msg}", True
 
-            logging.error(
-                f"[BROKER_LOGIN_FAILED] client={client_id} | "
-                f"http={response.status_code} | reason={err_msg}"
+            # HTTP 401: stop immediately, do NOT retry
+            if response.status_code == 401:
+                logging.error(
+                    f"[BROKER_LOGIN_FAILED] client={client_id} | http=401 (no retry) | reason={err_msg}"
+                )
+                return None, f"Broker rejected login (HTTP 401): {err_msg}", False
+
+            # HTTP 5xx: transient server error — allow up to MAX_TRANSIENT_LOGIN_ATTEMPTS
+            if response.status_code >= 500:
+                last_err = f"Broker server error (HTTP {response.status_code}): {err_msg}"
+                logging.warning(
+                    f"[BROKER_LOGIN_RETRY] client={client_id} | attempt={attempt}/{MAX_TRANSIENT_LOGIN_ATTEMPTS} | {last_err}"
+                )
+            else:
+                # Other 4xx client errors: do not retry to avoid account lockout
+                logging.error(
+                    f"[BROKER_LOGIN_FAILED] client={client_id} | http={response.status_code} | reason={err_msg}"
+                )
+                return None, f"Broker rejected login (HTTP {response.status_code}): {err_msg}", False
+
+        except requests.exceptions.Timeout:
+            last_err = "Login request timed out. Please try again."
+            logging.warning(
+                f"[BROKER_LOGIN_RETRY] client={client_id} | attempt={attempt}/{MAX_TRANSIENT_LOGIN_ATTEMPTS} | timeout"
             )
-            return None, f"Broker rejected login (HTTP {response.status_code}): {err_msg}", False
+        except requests.exceptions.RequestException as exc:
+            last_err = f"Network error during login: {str(exc)}"
+            logging.warning(
+                f"[BROKER_LOGIN_RETRY] client={client_id} | attempt={attempt}/{MAX_TRANSIENT_LOGIN_ATTEMPTS} | {last_err}"
+            )
+        except Exception as exc:
+            logging.error(f"[BROKER_LOGIN_FAILED] client={client_id} | exception={exc}")
+            return None, f"System error during login: {str(exc)}", False
 
-    except requests.exceptions.Timeout:
-        logging.error(f"[BROKER_LOGIN_FAILED] client={client_id} | timeout")
-        return None, "Login request timed out. Please try again.", False
+        if attempt < MAX_TRANSIENT_LOGIN_ATTEMPTS:
+            time.sleep(LOGIN_RETRY_BACKOFF_SECONDS[attempt - 1])
 
-    except Exception as exc:
-        logging.error(f"[BROKER_LOGIN_FAILED] client={client_id} | exception={exc}")
-        return None, f"System error during login: {str(exc)}", False
+    logging.error(
+        f"[BROKER_LOGIN_FAILED] client={client_id} | exhausted {MAX_TRANSIENT_LOGIN_ATTEMPTS} attempts | {last_err}"
+    )
+    return None, last_err, False

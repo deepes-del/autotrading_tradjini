@@ -24,6 +24,11 @@ from session_manager import (
     get_user_trading_mode,
     set_user_trading_mode,
     normalize_trading_mode,
+    get_account_status,
+    is_account_approved,
+    clear_login_failure_state,
+    evict_user_session_cache,
+    trigger_broker_login_for_approved_user,
 )
 import os
 import time
@@ -238,6 +243,10 @@ def connect_broker(creds: BrokerCredentials):
     if not user_id:
         return {"error": "Invalid or expired platform session."}
 
+    acct_status = get_account_status(user_id, force_refresh=True)
+    if acct_status != "approved":
+        return {"error": f"Account is {acct_status}. Admin approval is required before connecting broker."}
+
     allowed, wait_secs = can_attempt_login(user_id)
     if not allowed:
         return {"error": f"Please wait {wait_secs} seconds."}
@@ -269,7 +278,13 @@ def connect_broker(creds: BrokerCredentials):
     logging.info(f"[BROKER_LOGIN] Connect request | user={user_id} | client={client_id}")
 
     # ── Call Tradejini login ───────────────────────────────────────────────
-    token, err_msg, is_blocked = login_tradejini(api_key, client_id, trading_pin, totp_secret)
+    token, err_msg, is_blocked = login_tradejini(
+        api_key,
+        client_id,
+        trading_pin,
+        totp_secret,
+        should_continue_fn=lambda: is_account_approved(user_id, force_refresh=True),
+    )
 
     if is_blocked:
         invalidate_user_session(user_id, reason="ACCOUNT_BLOCKED")
@@ -281,6 +296,7 @@ def connect_broker(creds: BrokerCredentials):
         return {"error": f"Login failed: {err_msg}"}
 
     # ── Success ──────────────────────────────────────────────────────────
+    clear_login_failure_state(user_id)
     normalized_client_id = client_id.strip().upper()
     create_user_session(user_id, api_key.strip(), normalized_client_id, token)
 
@@ -334,6 +350,14 @@ def test_broker_login(req: TestBrokerLoginRequest):
     user_id = validate_app_session(req.session_token)
     if not user_id:
         return {"error": "Invalid or expired platform session. Please log in again."}
+
+    acct_status = get_account_status(user_id, force_refresh=True)
+    if acct_status != "approved":
+        return {
+            "success": False,
+            "blocked": (acct_status == "blocked"),
+            "message": f"Account is {acct_status}. Broker login is disabled.",
+        }
 
     # Rate-limit check (same pool as /connect-broker to prevent abuse)
     allowed, wait_secs = can_attempt_login(user_id)
@@ -603,6 +627,9 @@ def sync_user_trades_api(req: StopBotRequest):
     user_id = validate_app_session(req.session_token)
     if not user_id:
         return {"error": "Invalid platform session"}
+    acct_status = get_account_status(user_id, force_refresh=True)
+    if acct_status != "approved":
+        return {"status": "error", "error": f"Account is {acct_status} — broker synchronization disabled"}
     import broker_sync
     res = broker_sync.reconcile_user_trades(user_id)
     return {
@@ -613,10 +640,9 @@ def sync_user_trades_api(req: StopBotRequest):
 
 
 @app.get("/api/trades")
-def get_user_trades_api(session_token: str, sync: bool = True):
+def get_user_trades_api(session_token: str, sync: bool = False):
     """
     Return the authenticated user's open trades and trade history (strictly isolated by user_id).
-    Reconciles against Tradejini when needed so manual/partial exits reflect immediately.
     """
     user_id = validate_app_session(session_token)
     if not user_id:
@@ -626,7 +652,11 @@ def get_user_trades_api(session_token: str, sync: bool = True):
     import data_fetcher
 
     sync_status = broker_sync.get_user_sync_status(user_id)
-    if sync and (time.time() - float(sync_status.get("last_sync_epoch") or 0.0)) >= 2.5:
+    if (
+        sync
+        and is_account_approved(user_id)
+        and (time.time() - float(sync_status.get("last_sync_epoch") or 0.0)) >= broker_sync.SYNC_INTERVAL_SECONDS
+    ):
         broker_sync.reconcile_user_trades(user_id)
         sync_status = broker_sync.get_user_sync_status(user_id)
 
@@ -678,10 +708,10 @@ def get_user_trades_api(session_token: str, sync: bool = True):
         else:
             realized_pnl = 0.0
 
-        # Live LTP & Unrealized P&L for open trades
+        # Live LTP & Unrealized P&L for open trades (approved accounts only)
         current_ltp = None
         unrealized_pnl = float(t.get("unrealized_pnl") or 0.0)
-        if status_up == "OPEN" and rem_qty > 0:
+        if status_up == "OPEN" and rem_qty > 0 and is_account_approved(user_id):
             sym_id = t.get("sym_id") or broker_sync._resolve_sym_id(t.get("symbol"), None)
             if sym_id:
                 try:
@@ -731,20 +761,6 @@ def get_user_trades_api(session_token: str, sync: bool = True):
             "total_unrealized_pnl": round(total_unrealized_pnl, 2),
         },
         "sync_status": sync_status,
-        "market_health": data_fetcher.get_market_data_health(),
-    }
-
-
-@app.get("/api/market-health")
-def market_health_api(session_token: str):
-    user_id = validate_app_session(session_token)
-    if not user_id:
-        return {"error": "Invalid session"}
-    import data_fetcher
-    import broker_sync
-    return {
-        "market_health": data_fetcher.get_market_data_health(),
-        "sync_status": broker_sync.get_user_sync_status(user_id),
     }
 
 
@@ -848,6 +864,13 @@ def admin_approve(req: AdminActionReq):
         )
         import session_manager
         session_manager.update_cached_user_status(req.user_id, status="approved")
+        # Initiate broker login in background if no valid session exists
+        threading.Thread(
+            target=trigger_broker_login_for_approved_user,
+            args=(req.user_id,),
+            daemon=True,
+            name=f"approve-login-{req.user_id}",
+        ).start()
         return {"status": f"User {req.user_id} approved"}
     except Exception as e:
         return {"error": str(e)}
@@ -860,6 +883,8 @@ def admin_start_bot(req: AdminActionReq):
     
     from main import start_bot
     import broker_sync
+    if not is_account_approved(req.user_id, force_refresh=True):
+        return {"error": "User is not approved. Cannot start bot."}
     if not has_session(req.user_id):
         return {"error": "Broker not connected for this user"}
 
@@ -977,7 +1002,11 @@ def admin_disapprove_user(req: AdminActionReq):
             ).eq("user_id", req.user_id).execute()
         )
         import session_manager
+        import broker_sync
         session_manager.update_cached_user_status(req.user_id, status="blocked", bot_running=False)
+        evict_user_session_cache(req.user_id)
+        clear_login_failure_state(req.user_id)
+        broker_sync._set_user_sync_status(req.user_id, False, "Account blocked by admin")
         logging.info(f"[ADMIN] User {req.user_id} blocked.")
         return {"status": f"User {req.user_id} blocked", "bot": "stopped"}
     except Exception as e:

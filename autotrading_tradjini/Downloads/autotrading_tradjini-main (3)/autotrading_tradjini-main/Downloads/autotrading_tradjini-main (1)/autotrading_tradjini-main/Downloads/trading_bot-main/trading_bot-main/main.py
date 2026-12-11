@@ -922,14 +922,14 @@ def _run_bot_logic(user_config: dict) -> None:
 
         # ── Centralized user safety status check (cached in session_manager) ──
         import session_manager
+        acct_status = session_manager.get_account_status(user_id)
+        if acct_status != "approved":
+            add_log(user_id, f"🚫 Account status is '{acct_status}' — bot terminating.")
+            break
         status_row = session_manager.get_cached_user_status(user_id)
-        if status_row is not None:
-            if status_row.get("status") == "blocked":
-                add_log(user_id, "🚫 Account blocked by admin — bot terminating.")
-                break
-            if not status_row.get("bot_running", True):
-                add_log(user_id, "⏹️ bot_running=False detected in DB — stopping.")
-                break
+        if status_row is not None and not status_row.get("bot_running", True):
+            add_log(user_id, "⏹️ bot_running=False detected in DB — stopping.")
+            break
 
         ist_now      = datetime.datetime.now(config.TIMEZONE)
         market_start = ist_now.replace(hour=9,  minute=15, second=0, microsecond=0)

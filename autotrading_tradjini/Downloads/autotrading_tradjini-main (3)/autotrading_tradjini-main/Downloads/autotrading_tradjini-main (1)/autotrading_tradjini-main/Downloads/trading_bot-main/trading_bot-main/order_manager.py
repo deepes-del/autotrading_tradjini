@@ -60,11 +60,16 @@ _active_user_lock = threading.Lock()
 
 
 def _get_any_active_user_id() -> str | None:
-    """Return any user_id that currently has an active broker session, prioritized by freshest first (cached for 15s)."""
+    """Return any approved user_id that currently has an active broker session, prioritized by freshest first (cached for 15s)."""
+    from session_manager import is_account_approved
     now = time.time()
     with _active_user_lock:
-        if _ACTIVE_USER_CACHE["user_id"] is not None and (now - _ACTIVE_USER_CACHE["cached_at"]) < 15.0:
-            return _ACTIVE_USER_CACHE["user_id"]
+        cached_uid = _ACTIVE_USER_CACHE["user_id"]
+        if cached_uid is not None and (now - _ACTIVE_USER_CACHE["cached_at"]) < 15.0:
+            if is_account_approved(cached_uid):
+                return cached_uid
+            _ACTIVE_USER_CACHE["user_id"] = None
+            _ACTIVE_USER_CACHE["cached_at"] = 0.0
 
     try:
         from supabase_client import supabase
@@ -73,20 +78,20 @@ def _get_any_active_user_id() -> str | None:
             .select("user_id")
             .eq("is_active", True)
             .order("token_created_at", desc=True)
-            .limit(1)
+            .limit(20)
             .execute()
         )
-        if res.data:
-            uid = res.data[0]["user_id"]
-            with _active_user_lock:
-                _ACTIVE_USER_CACHE["user_id"] = uid
-                _ACTIVE_USER_CACHE["cached_at"] = now
-            return uid
+        for row in (res.data or []):
+            uid = row.get("user_id")
+            if uid and is_account_approved(uid):
+                with _active_user_lock:
+                    _ACTIVE_USER_CACHE["user_id"] = uid
+                    _ACTIVE_USER_CACHE["cached_at"] = now
+                return uid
     except Exception as exc:
         logging.error(f"[INSTRUMENT] Could not find active broker session: {exc}")
 
-    with _active_user_lock:
-        return _ACTIVE_USER_CACHE["user_id"]
+    return None
 
 
 # ─────────────────────────────────────────────────────────────
@@ -882,6 +887,10 @@ def _public_get(url: str, params: dict | None = None, timeout: int = 30):
 
 
 def _get(path: str, user_id: str, params: dict | None = None):
+    from session_manager import is_account_approved
+    if not is_account_approved(user_id):
+        logging.warning(f"[BROKER BLOCKED] Skipping GET {path} for non-approved user {user_id}")
+        return None
     url = f"{BASE_URL}{path}"
     _log_auth_check(user_id, path)
     try:
@@ -914,6 +923,10 @@ def _get(path: str, user_id: str, params: dict | None = None):
 
 
 def _post_form(path: str, user_id: str, payload: dict):
+    from session_manager import is_account_approved
+    if not is_account_approved(user_id):
+        logging.warning(f"[BROKER BLOCKED] Skipping POST {path} for non-approved user {user_id}")
+        return None
     url = f"{BASE_URL}{path}"
     _log_auth_check(user_id, path)
     try:
@@ -956,6 +969,10 @@ def _post_form(path: str, user_id: str, payload: dict):
 
 
 def _delete(path: str, user_id: str, params: dict):
+    from session_manager import is_account_approved
+    if not is_account_approved(user_id):
+        logging.warning(f"[BROKER BLOCKED] Skipping DELETE {path} for non-approved user {user_id}")
+        return None
     url = f"{BASE_URL}{path}"
     _log_auth_check(user_id, path)
     try:
@@ -1215,6 +1232,17 @@ def _request_strict(
     Execute a Tradejini API request and distinguish success from API failure / auth failure.
     Returns {"ok": bool, "data": any, "auth_error": bool, "error": str | None, "status_code": int | None}.
     """
+    from session_manager import is_account_approved, get_account_status
+    if not is_account_approved(user_id):
+        acct_status = get_account_status(user_id)
+        logging.warning(f"[BROKER BLOCKED] Skipping {method.upper()} {path} for user {user_id} (status={acct_status})")
+        return {
+            "ok": False,
+            "data": None,
+            "auth_error": True,
+            "error": f"Account is {acct_status} — broker API access disabled",
+            "status_code": None,
+        }
     url = f"{BASE_URL}{path}"
     _log_auth_check(user_id, path)
 

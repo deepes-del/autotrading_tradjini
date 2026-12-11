@@ -306,7 +306,6 @@ def get_market_data_health() -> dict:
                 fresh = age <= 90.0
                 reason = "fresh" if fresh else f"stale ({age:.1f}s)"
             snapshot[idx] = {
-                "ltp": MARKET_LTP_CACHE.get(idx),
                 "fresh": fresh,
                 "reason": reason,
                 "consecutive_failures": h["consecutive_failures"],
@@ -371,6 +370,9 @@ def _option_ltp_engine_loop():
 
 
 def _fetch_option_ltp_raw(user_id: str, symboltoken: str, symbol: str) -> float | None:
+    from session_manager import is_account_approved
+    if not is_account_approved(user_id):
+        return None
     now_ts = int(time.time())
     from_ts = now_ts - 600  # last 10 minutes
     symbol_id = symboltoken
@@ -1419,6 +1421,9 @@ def get_ltp(
 # ── Strategy Three helpers ────────────────────────────────────
 
 def fetch_option_candles(user_id: str, symboltoken: str, interval: str = "5") -> pd.DataFrame:
+    from session_manager import is_account_approved
+    if not is_account_approved(user_id):
+        return pd.DataFrame()
     now_ts = int(time.time())
     # 2 days of history to seed EMA21 correctly
     from_ts = now_ts - 172800 

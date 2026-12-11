@@ -19,7 +19,7 @@ from supabase_client import supabase, supabase_retry, safe_write_row
 import order_manager
 import session_manager
 
-SYNC_INTERVAL_SECONDS = 3.0
+SYNC_INTERVAL_SECONDS = 300.0
 
 _sync_engine_started = False
 _sync_engine_lock = threading.Lock()
@@ -656,10 +656,21 @@ def _reconcile_single_trade(
 def reconcile_user_trades(user_id: str) -> dict:
     """
     Reconcile all OPEN Supabase trades for `user_id` against Tradejini broker state.
-    Never closes trades if broker API calls fail.
+    Runs only for approved accounts, prevents overlapping syncs per user,
+    and never closes trades if broker API calls fail or account is disabled.
     """
     user_lock = _get_user_sync_lock(user_id)
-    with user_lock:
+    if not user_lock.acquire(blocking=False):
+        logging.info(f"[BROKER SYNC] Skipping overlapping sync for {user_id} (already running).")
+        return {"ok": True, "skipped": True, "reason": "Sync already in progress", "updated": []}
+
+    try:
+        acct_status = session_manager.get_account_status(user_id, force_refresh=True)
+        if acct_status != "approved":
+            err = f"Account status is '{acct_status}' — broker synchronization disabled"
+            _set_user_sync_status(user_id, False, err)
+            return {"ok": False, "error": err, "updated": []}
+
         try:
             open_res = supabase_retry(
                 lambda: supabase.table("broker_trades")
@@ -675,10 +686,10 @@ def reconcile_user_trades(user_id: str) -> dict:
             _set_user_sync_status(user_id, False, err)
             return {"ok": False, "error": err, "updated": []}
 
-        # Check broker session
+        # Check broker session via centralized session_manager
         session = session_manager.get_user_session(user_id)
         if not session:
-            # Try auto-login only if user has open trades or active bot
+            # Try auto-login only if user is approved and has open trades
             if open_trades:
                 if not session_manager.attempt_broker_auto_login(user_id):
                     err = "No active broker session"
@@ -726,6 +737,8 @@ def reconcile_user_trades(user_id: str) -> dict:
 
         _set_user_sync_status(user_id, True, None)
         return {"ok": True, "error": None, "updated": updated, "positions": pos_res["positions"]}
+    finally:
+        user_lock.release()
 
 
 def _get_users_needing_sync() -> list[str]:
@@ -748,7 +761,7 @@ def _get_users_needing_sync() -> list[str]:
     except Exception:
         pass
 
-    return sorted(user_ids)
+    return sorted(uid for uid in user_ids if session_manager.is_account_approved(uid))
 
 
 def _broker_sync_loop() -> None:
@@ -867,6 +880,11 @@ def recover_state_on_startup() -> dict:
 
     for uid in candidate_users:
         try:
+            acct_status = session_manager.get_account_status(uid, force_refresh=True)
+            if acct_status != "approved":
+                logging.info(f"[RECOVERY] Skipping user {uid} (status={acct_status}) — preserving DB trades without broker calls.")
+                continue
+
             session = session_manager.get_user_session(uid)
             if not session:
                 session_manager.attempt_broker_auto_login(uid)
