@@ -37,6 +37,7 @@ IST                    = pytz.timezone("Asia/Kolkata")
 # Value: {"token": str, "symbol": str, "expiry": str}
 instrument_map: dict[str, dict] = {}
 instrument_map_lock = threading.Lock()
+_LOT_SIZE_CACHE: dict[str, int] = {}
 
 # Metadata for logging / admin
 INSTRUMENT_MAP_META = {
@@ -382,6 +383,7 @@ def build_instrument_map(force: bool = False) -> bool:
                           or clean_val(row.get("dispName")))
             expiry_raw = row.get("expiry")
             strike_raw = row.get("strike")
+            lot_raw    = row.get("lot") or row.get("lotSize") or row.get("lot_size")
 
             if not sym_id_val or not trad_sym:
                 continue
@@ -406,6 +408,11 @@ def build_instrument_map(force: bool = False) -> bool:
             if abs(strike_num) >= 100_000:
                 strike_num = round(strike_num / 100.0, 2)
 
+            try:
+                lot_size = int(float(str(lot_raw))) if lot_raw and clean_val(lot_raw) != "" else 0
+            except (ValueError, TypeError):
+                lot_size = 0
+
             records_raw.append({
                 "sym_id":      sym_id_val,
                 "trad_symbol": trad_sym,
@@ -413,6 +420,7 @@ def build_instrument_map(force: bool = False) -> bool:
                 "strike":      strike_num,
                 "expiry":      expiry_str,
                 "option_type": opt_type,
+                "lot_size":    lot_size,
             })
         except (ValueError, TypeError, AttributeError):
             continue
@@ -439,10 +447,13 @@ def build_instrument_map(force: bool = False) -> bool:
         for r in sym_expiry_records:
             key = f"{r['symbol']}_{int(r['strike'])}_{r['option_type']}"
             new_map[key] = {
-                "token":  r["sym_id"],
-                "symbol": r["trad_symbol"],
-                "expiry": r["expiry"],
+                "token":    r["sym_id"],
+                "symbol":   r["trad_symbol"],
+                "expiry":   r["expiry"],
+                "lot_size": r.get("lot_size", 0),
             }
+            if r.get("lot_size", 0) > 0:
+                _LOT_SIZE_CACHE[sym] = int(r["lot_size"])
             count += 1
         logging.info(f"[INSTRUMENT CACHE] Loaded {len(sym_expiry_records)} contracts for {sym} (nearest expiry: {sym_nearest_expiry})")
 
@@ -649,6 +660,82 @@ def _find_closest_strike(key_prefix: str, atm_strike: int, step: int, opt_type: 
                 except ValueError:
                     continue
     return closest_key
+
+
+def select_option_by_premium_range(
+    user_id: str,
+    index_ltp: float,
+    index_name: str = "NIFTY",
+    option_type: str = "PE",
+    min_premium: float = 180.0,
+    max_premium: float = 220.0,
+    max_candidates: int = 30,
+) -> tuple[str | None, str | None, float | None, str | None]:
+    """
+    Select an eligible CE/PE contract (ATM, ITM, or OTM) for `index_name` whose LIVE
+    option premium is strictly within [min_premium, max_premium] (₹180–₹220),
+    picking the contract with the HIGHEST available premium in range.
+
+    Returns (sym_id, trad_symbol, live_ltp, expiry) or (None, None, None, None).
+    """
+    index_upper = (index_name or "NIFTY").upper().strip()
+    opt_upper = (option_type or "PE").upper().strip()
+    if opt_upper not in ("CE", "PE"):
+        return None, None, None, None
+
+    candidates: list[tuple[float, int, dict]] = []
+    with instrument_map_lock:
+        for key, entry in instrument_map.items():
+            parts = key.split("_")
+            if len(parts) == 3 and parts[0] == index_upper and parts[2] == opt_upper:
+                try:
+                    strike_val = int(parts[1])
+                except ValueError:
+                    continue
+                candidates.append((abs(strike_val - float(index_ltp)), strike_val, dict(entry)))
+
+    if not candidates:
+        logging.error(f"[OPTION SELECT] No {index_upper} {opt_upper} contracts in instrument_map")
+        return None, None, None, None
+
+    candidates.sort(key=lambda item: item[0])
+    scan_list = candidates[:max_candidates]
+
+    import data_fetcher
+    eligible: list[dict] = []
+    for _, strike_val, entry in scan_list:
+        tok = str(entry.get("token") or "")
+        sym = str(entry.get("symbol") or "")
+        exp = entry.get("expiry")
+        if not tok or not sym:
+            continue
+        live_ltp = data_fetcher._fetch_option_ltp_raw(user_id, tok, sym)
+        if live_ltp is None:
+            continue
+        price = float(live_ltp)
+        if min_premium <= price <= max_premium:
+            eligible.append({
+                "token": tok,
+                "symbol": sym,
+                "ltp": price,
+                "expiry": exp,
+                "strike": strike_val,
+            })
+
+    if not eligible:
+        logging.warning(
+            f"[OPTION SELECT] No {index_upper} {opt_upper} contract found in ₹{min_premium:.0f}-₹{max_premium:.0f} "
+            f"(spot={index_ltp:.2f}, scanned={len(scan_list)} strikes) — skipping trade."
+        )
+        return None, None, None, None
+
+    best = max(eligible, key=lambda c: c["ltp"])
+    logging.info(
+        f"[OPTION SELECT] Selected {best['symbol']} (token={best['token']}, strike={best['strike']}, "
+        f"expiry={best['expiry']}) at live LTP ₹{best['ltp']:.2f} "
+        f"(highest of {len(eligible)} eligible in ₹{min_premium:.0f}-₹{max_premium:.0f})"
+    )
+    return best["token"], best["symbol"], best["ltp"], best["expiry"]
 
 
 def select_atm_option(
@@ -1520,9 +1607,51 @@ def check_order_margin(
 
 
 def get_lot_size_for_symbol(index_name: str, sym_id: str | None = None) -> int:
-    """Return exchange lot size for NIFTY/BANKNIFTY."""
-    idx = (index_name or "NIFTY").upper()
-    return 30 if idx == "BANKNIFTY" else 65
+    """
+    Dynamically retrieve exchange lot size for NIFTY/BANKNIFTY from instrument_map
+    or Supabase instrument_master; falls back safely only if instrument data is unavailable.
+    """
+    idx = (index_name or "NIFTY").upper().strip()
+
+    with instrument_map_lock:
+        if sym_id:
+            for entry in instrument_map.values():
+                if str(entry.get("token")) == str(sym_id) and int(entry.get("lot_size") or 0) > 0:
+                    ls = int(entry["lot_size"])
+                    _LOT_SIZE_CACHE[idx] = ls
+                    return ls
+        prefix = f"{idx}_"
+        for key, entry in instrument_map.items():
+            if key.startswith(prefix) and int(entry.get("lot_size") or 0) > 0:
+                ls = int(entry["lot_size"])
+                _LOT_SIZE_CACHE[idx] = ls
+                return ls
+        cached = _LOT_SIZE_CACHE.get(idx)
+        if cached and cached > 0:
+            return cached
+
+    try:
+        from supabase_client import supabase, supabase_retry
+        res = supabase_retry(
+            lambda: supabase.table("instrument_master")
+            .select("lot_size")
+            .eq("symbol", idx)
+            .gt("lot_size", 0)
+            .order("updated_date", desc=True)
+            .limit(1)
+            .execute()
+        )
+        if res and res.data and int(res.data[0].get("lot_size") or 0) > 0:
+            ls = int(res.data[0]["lot_size"])
+            with instrument_map_lock:
+                _LOT_SIZE_CACHE[idx] = ls
+            return ls
+    except Exception as exc:
+        logging.warning(f"[LOT SIZE] Supabase lookup failed for {idx}: {exc}")
+
+    fallback = 30 if idx == "BANKNIFTY" else 65
+    logging.warning(f"[LOT SIZE] Dynamic lot size unavailable for {idx} — using fallback {fallback}")
+    return fallback
 
 
 def validate_order_quantity(index_name: str, qty: int, sym_id: str | None = None) -> tuple[bool, int, str]:

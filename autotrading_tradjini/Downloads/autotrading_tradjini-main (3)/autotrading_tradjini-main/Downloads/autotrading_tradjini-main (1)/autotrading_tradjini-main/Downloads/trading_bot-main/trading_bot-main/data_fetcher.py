@@ -333,37 +333,56 @@ def start_market_data_engine():
             logging.info("[MARKET ENGINE] Central Market Data, Option, and User Status Engines started.")
 
 
+def _select_token_owner_user_id(owner_user_ids: list[str]) -> str | None:
+    """
+    Pick an approved user with an active broker session strictly from the users
+    who requested this option token — never borrowing an unrelated user's session.
+    """
+    import session_manager
+    for uid in owner_user_ids:
+        if not uid:
+            continue
+        if session_manager.is_account_approved(uid) and session_manager.get_user_session(uid) is not None:
+            return uid
+    return None
+
+
+def _poll_active_option_tokens_once() -> None:
+    MARKET_DATA_HEALTH["option_engine_heartbeat"] = time.time()
+    now = time.time()
+    active_tokens = []
+    with option_cache_lock:
+        for tok, info in list(ACTIVE_OPTION_TOKENS.items()):
+            if now - info["last_requested"] < 10:
+                owners = list(info.get("user_ids") or [])
+                if not owners and info.get("user_id"):
+                    owners = [info["user_id"]]
+                active_tokens.append((tok, info["symbol"], owners))
+            else:
+                ACTIVE_OPTION_TOKENS.pop(tok, None)
+
+    for tok, sym, owners in active_tokens:
+        owner_uid = _select_token_owner_user_id(owners)
+        if not owner_uid:
+            logging.warning(f"[OPTION ENGINE] No active approved owner session for token {tok} ({sym}) — skipping poll.")
+            continue
+        try:
+            ltp = _fetch_option_ltp_raw(owner_uid, tok, sym)
+            if ltp is not None:
+                with option_cache_lock:
+                    OPTION_LTP_CACHE[tok] = {
+                        "price": float(ltp),
+                        "updated_at": time.time(),
+                    }
+        except Exception as e:
+            logging.error(f"[OPTION ENGINE] Error fetching LTP for token {tok} (user={owner_uid}): {e}")
+
+
 def _option_ltp_engine_loop():
-    import order_manager
     logging.info("[OPTION ENGINE] Central Option LTP Engine loop started.")
     while True:
         try:
-            MARKET_DATA_HEALTH["option_engine_heartbeat"] = time.time()
-            now = time.time()
-            active_tokens = []
-            with option_cache_lock:
-                for tok, info in list(ACTIVE_OPTION_TOKENS.items()):
-                    if now - info["last_requested"] < 10:
-                        active_tokens.append((tok, info["symbol"]))
-                    else:
-                        ACTIVE_OPTION_TOKENS.pop(tok, None)
-
-            if active_tokens:
-                user_id = order_manager._get_any_active_user_id()
-                if user_id:
-                    for tok, sym in active_tokens:
-                        try:
-                            ltp = _fetch_option_ltp_raw(user_id, tok, sym)
-                            if ltp is not None:
-                                with option_cache_lock:
-                                    OPTION_LTP_CACHE[tok] = {
-                                        "price": float(ltp),
-                                        "updated_at": time.time()
-                                    }
-                        except Exception as e:
-                            logging.error(f"[OPTION ENGINE] Error fetching LTP for token {tok}: {e}")
-                else:
-                    logging.warning("[OPTION ENGINE] No active broker session found to poll options.")
+            _poll_active_option_tokens_once()
         except Exception as err:
             logging.error(f"[OPTION ENGINE] Error in loop: {err}", exc_info=True)
         time.sleep(1)
@@ -1390,14 +1409,20 @@ def get_ltp(
         # Check central Option LTP Cache
         now = time.time()
         with option_cache_lock:
-            # Register/refresh in active set so the background loop polls it
+            # Register/refresh in active set with requesting user_id ownership
             if symboltoken not in ACTIVE_OPTION_TOKENS:
                 ACTIVE_OPTION_TOKENS[symboltoken] = {
                     "symbol": symbol,
+                    "user_ids": [user_id] if user_id else [],
                     "last_requested": now
                 }
             else:
                 ACTIVE_OPTION_TOKENS[symboltoken]["last_requested"] = now
+                owners = ACTIVE_OPTION_TOKENS[symboltoken].setdefault("user_ids", [])
+                if user_id:
+                    if user_id in owners:
+                        owners.remove(user_id)
+                    owners.insert(0, user_id)
 
             cached = OPTION_LTP_CACHE.get(symboltoken)
             if cached is not None:

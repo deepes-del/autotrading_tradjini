@@ -518,7 +518,7 @@ def _reconcile_single_trade(
             realized_pnl = 0.0
 
         # Cancel any remaining open protective SL order
-        if sl_order_id and sl_order_id != "UNKNOWN":
+        if sl_order_id and sl_order_id not in ("UNKNOWN", "NONE"):
             if order_manager.is_sl_order_active(user_id, sl_order_id):
                 order_manager.cancel_order(user_id, sl_order_id)
 
@@ -537,6 +537,7 @@ def _reconcile_single_trade(
             "exit_reason": exit_reason,
             "closed_at": closed_at_iso,
             "last_synced_at": now_iso,
+            "exit_order_id": exit_order_ids_seen[-1] if exit_order_ids_seen else None,
             "exit_order_ids": exit_order_ids_seen,
             "broker_trade_ids": exit_trade_ids_seen or entry_trade_ids,
             "broker_trade_id": (exit_trade_ids_seen[-1] if exit_trade_ids_seen else (entry_trade_ids[-1] if entry_trade_ids else None)),
@@ -600,8 +601,9 @@ def _reconcile_single_trade(
 
     if partial_changed:
         # Adjust protective SL order qty at broker so SL does not over-exit!
-        if sl_order_id and sl_order_id != "UNKNOWN":
-            sl_trigger = _safe_float(trade.get("sl"), 0.0) or 0.0
+        sl_prot_mode = str(trade.get("sl_protection_mode") or "INDEX_ONLY").upper()
+        if sl_prot_mode == "OPTION_SL_PROTECTION" and sl_order_id and sl_order_id not in ("UNKNOWN", "NONE"):
+            sl_trigger = _safe_float(trade.get("protective_option_sl") or trade.get("sl"), 0.0) or 0.0
             if sl_trigger > 0:
                 new_sl_id = order_manager.modify_sl_order_qty(
                     user_id=user_id,
@@ -797,14 +799,28 @@ def build_active_trade_from_db_row(user_id: str, trade: dict) -> dict:
     trading_mode = (trade.get("trading_mode") or ("SELLER" if entry_side == "SELL" else "BUYER")).upper()
     exit_side = "BUY" if entry_side == "SELL" else "SELL"
     remaining_qty = _safe_int(trade.get("remaining_qty"), _safe_int(trade.get("qty"), 0))
-    sl_order_id = trade.get("sl_order_id") or "UNKNOWN"
+    sl_order_id = trade.get("sl_order_id") or "NONE"
+    sl_protection_mode = str(trade.get("sl_protection_mode") or "INDEX_ONLY").upper()
+    if sl_protection_mode != "OPTION_SL_PROTECTION":
+        sl_protection_mode = "INDEX_ONLY"
 
-    if sl_order_id == "UNKNOWN":
+    protective_sl_active = False
+    if sl_protection_mode == "OPTION_SL_PROTECTION":
         ord_res = order_manager.get_broker_orders(user_id)
         if ord_res["ok"]:
-            found_sl = _find_open_sl_order_for_symbol(ord_res["orders"], symbol, sym_id, exit_side)
-            if found_sl:
-                sl_order_id = found_sl
+            if sl_order_id not in ("UNKNOWN", "NONE"):
+                for o in ord_res["orders"]:
+                    oid = str(o.get("orderId") or o.get("orderid") or "")
+                    if oid == str(sl_order_id) and _order_status(o) in ("open", "pending", "trigger pending", "open pending"):
+                        protective_sl_active = True
+                        break
+            if not protective_sl_active:
+                found_sl = _find_open_sl_order_for_symbol(ord_res["orders"], symbol, sym_id, exit_side)
+                if found_sl:
+                    sl_order_id = found_sl
+                    protective_sl_active = True
+                else:
+                    sl_order_id = "UNKNOWN"
 
     opt_type = trade.get("option_type")
     if not opt_type:
@@ -820,15 +836,30 @@ def build_active_trade_from_db_row(user_id: str, trade: dict) -> dict:
     elif opt_type in ("CE", "PE"):
         signal_direction = ("PE" if opt_type == "CE" else "CE") if trading_mode == "SELLER" else opt_type
 
+    protective_opt_sl = _safe_float(trade.get("protective_option_sl"), None)
+    if protective_opt_sl is None and sl_protection_mode == "OPTION_SL_PROTECTION":
+        protective_opt_sl = _safe_float(trade.get("sl"), None)
+
     return {
         "db_trade_id": str(trade["id"]),
         "opt_tok": sym_id or "",
         "opt_sym": symbol,
+        "index_name": trade.get("index_name") or "NIFTY",
+        "expiry": trade.get("expiry"),
+        "lots": _safe_int(trade.get("lots"), 1),
+        "lot_size_used": _safe_int(trade.get("lot_size_used"), 0),
         "trade_qty": remaining_qty,
         "original_qty": _safe_int(trade.get("qty"), remaining_qty),
         "entry_price": float(trade.get("executed_price") or 0.0),
-        "option_sl": float(trade.get("sl") or 0.0),
-        "option_target": float(trade.get("target") or 0.0),
+        "index_entry_price": _safe_float(trade.get("index_entry_price"), None),
+        "index_sl": _safe_float(trade.get("index_sl"), None),
+        "index_target": _safe_float(trade.get("index_target"), None),
+        "risk_reward_ratio": trade.get("risk_reward_ratio") or "1:2",
+        "sl_protection_mode": sl_protection_mode,
+        "protective_option_sl": protective_opt_sl,
+        "protective_sl_active": protective_sl_active,
+        "option_sl": float(protective_opt_sl or trade.get("sl") or 0.0),
+        "option_target": float(trade.get("index_target") or trade.get("target") or 0.0),
         "buy_order_id": str(trade.get("broker_order_id") or ""),
         "sl_order_id": sl_order_id,
         "trading_mode": trading_mode,
@@ -934,10 +965,12 @@ def recover_state_on_startup() -> dict:
                     "strategy": cfg_row.get("strategy_name") or (recovered_active.get("strategy_name") if recovered_active else None) or "strategy_one",
                     "mode": cfg_row.get("mode") or "default",
                     "trading_mode": trading_mode,
+                    "risk_reward_ratio": cfg_row.get("risk_reward_ratio") or (recovered_active.get("risk_reward_ratio") if recovered_active else None) or "1:2",
+                    "sl_protection_mode": cfg_row.get("sl_protection_mode") or (recovered_active.get("sl_protection_mode") if recovered_active else None) or "INDEX_ONLY",
                     "sl": int(cfg_row.get("sl_points") or 20),
                     "target": int(cfg_row.get("target_points") or 40),
-                    "index": cfg_row.get("index_name") or "NIFTY",
-                    "lots": int(cfg_row.get("lots") or 1),
+                    "index": cfg_row.get("index_name") or (recovered_active.get("index_name") if recovered_active else None) or "NIFTY",
+                    "lots": int(cfg_row.get("lots") or (recovered_active.get("lots") if recovered_active else None) or 1),
                     "is_running": True,
                     "stop_requested": False,
                 }

@@ -93,6 +93,8 @@ class BotConfig(BaseModel):
     strategy: str = "strategy_one"
     mode: str = "default"
     trading_mode: str | None = None
+    risk_reward_ratio: str = "1:2"
+    sl_protection_mode: str = "INDEX_ONLY"
     sl: int = 25
     target: int = 50
     index: str = "NIFTY"
@@ -452,8 +454,9 @@ def bot_status(session_token: str):
 
 @app.post("/start-bot")
 def start_bot_api(config: BotConfig):
-    from main import start_bot
+    from main import start_bot, parse_risk_reward_ratio, normalize_sl_protection_mode
     import broker_sync
+    import order_manager
 
     user_id = validate_app_session(config.session_token)
     if not user_id:
@@ -494,15 +497,23 @@ def start_bot_api(config: BotConfig):
     except Exception as exc:
         logging.warning(f"[START BOT] Pre-start reconcile warning for {user_id}: {exc}")
 
+    rr_label, _ = parse_risk_reward_ratio(config.risk_reward_ratio)
+    prot_mode = normalize_sl_protection_mode(config.sl_protection_mode)
+    lot_size_used = order_manager.get_lot_size_for_symbol(config.index)
+    total_qty = int(config.lots) * lot_size_used
+
     user_config = {
         "user_id": user_id,
         "strategy": config.strategy,
         "mode": config.mode,
         "trading_mode": trading_mode,
+        "risk_reward_ratio": rr_label,
+        "sl_protection_mode": prot_mode,
         "sl": config.sl,
         "target": config.target,
         "index": config.index,
         "lots": config.lots,
+        "lot_size_used": lot_size_used,
         "is_running": True,
         "stop_requested": False,
     }
@@ -517,7 +528,15 @@ def start_bot_api(config: BotConfig):
     started = start_bot(user_id, user_config, recovered_active_trade=recovered_active)
 
     if started:
-        return {"status": "Bot started", "user_id": user_id, "trading_mode": trading_mode}
+        return {
+            "status": "Bot started",
+            "user_id": user_id,
+            "trading_mode": trading_mode,
+            "risk_reward_ratio": rr_label,
+            "sl_protection_mode": prot_mode,
+            "lot_size": lot_size_used,
+            "total_qty": total_qty,
+        }
     else:
         # Revert status if bot failed to start
         update_bot_status(user_id, False)
@@ -566,6 +585,18 @@ def save_trading_mode_api(req: TradingModeRequest):
     return {"status": "success", "trading_mode": mode}
 
 
+@app.get("/api/lot-size")
+def get_lot_size_api(session_token: str, index: str = "NIFTY"):
+    user_id = validate_app_session(session_token)
+    if not user_id:
+        return {"error": "Invalid session"}
+    import order_manager
+    idx = (index or "NIFTY").strip().upper()
+    if idx not in ("NIFTY", "BANKNIFTY"):
+        idx = "NIFTY"
+    return {"status": "success", "index": idx, "lot_size": order_manager.get_lot_size_for_symbol(idx)}
+
+
 @app.post("/api/bot-config/save")
 def save_bot_config(config: BotConfig):
     user_id = validate_app_session(config.session_token)
@@ -573,17 +604,25 @@ def save_bot_config(config: BotConfig):
         return {"error": "Invalid session"}
 
     try:
+        from main import parse_risk_reward_ratio, normalize_sl_protection_mode
+        import order_manager
         trading_mode = (
             set_user_trading_mode(user_id, config.trading_mode)
             if config.trading_mode
             else get_user_trading_mode(user_id)
         )
+        rr_label, _ = parse_risk_reward_ratio(config.risk_reward_ratio)
+        prot_mode = normalize_sl_protection_mode(config.sl_protection_mode)
+        lot_size_used = order_manager.get_lot_size_for_symbol(config.index)
         data = {
             "user_id": user_id,
             "index_name": config.index,
             "strategy_name": config.strategy,
             "mode": config.mode,
             "trading_mode": trading_mode,
+            "risk_reward_ratio": rr_label,
+            "sl_protection_mode": prot_mode,
+            "lot_size_used": lot_size_used,
             "sl_points": config.sl,
             "target_points": config.target,
             "lots": config.lots,
@@ -594,7 +633,14 @@ def save_bot_config(config: BotConfig):
             lambda p: supabase.table("bot_configs").upsert(p, on_conflict="user_id,index_name").execute(),
             data,
         )
-        return {"status": "success", "message": "Bot configuration saved.", "trading_mode": trading_mode}
+        return {
+            "status": "success",
+            "message": "Bot configuration saved.",
+            "trading_mode": trading_mode,
+            "risk_reward_ratio": rr_label,
+            "sl_protection_mode": prot_mode,
+            "lot_size": lot_size_used,
+        }
     except Exception as e:
         logging.error(f"[BOT_CONFIG] Save error: {e}")
         return {"error": str(e)}
@@ -606,13 +652,25 @@ def get_bot_config(session_token: str, index: str):
         return {"error": "Invalid session"}
 
     try:
+        from main import parse_risk_reward_ratio, normalize_sl_protection_mode
+        import order_manager
         trading_mode = get_user_trading_mode(user_id)
+        lot_size = order_manager.get_lot_size_for_symbol(index)
         res = supabase.table("bot_configs").select("*").eq("user_id", user_id).eq("index_name", index).execute()
         if res.data:
             cfg = dict(res.data[0])
             cfg["trading_mode"] = normalize_trading_mode(cfg.get("trading_mode") or trading_mode)
-            return {"status": "success", "config": cfg, "trading_mode": trading_mode}
-        return {"status": "not_found", "trading_mode": trading_mode}
+            cfg["risk_reward_ratio"] = parse_risk_reward_ratio(cfg.get("risk_reward_ratio"))[0]
+            cfg["sl_protection_mode"] = normalize_sl_protection_mode(cfg.get("sl_protection_mode"))
+            cfg["lot_size_used"] = int(cfg.get("lot_size_used") or lot_size)
+            return {"status": "success", "config": cfg, "trading_mode": trading_mode, "lot_size": lot_size}
+        return {
+            "status": "not_found",
+            "trading_mode": trading_mode,
+            "lot_size": lot_size,
+            "risk_reward_ratio": "1:2",
+            "sl_protection_mode": "INDEX_ONLY",
+        }
     except Exception as e:
         logging.error(f"[BOT_CONFIG] Fetch error: {e}")
         return {"error": str(e)}
@@ -911,6 +969,8 @@ def admin_start_bot(req: AdminActionReq):
         "strategy": "strategy_one",
         "mode": "default",
         "trading_mode": trading_mode,
+        "risk_reward_ratio": "1:2",
+        "sl_protection_mode": "INDEX_ONLY",
         "sl": 25,
         "target": 50,
         "index": "NIFTY",

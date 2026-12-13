@@ -720,12 +720,12 @@
           <div class="pv" id="r-strategy">Strategy One</div>
         </div>
         <div class="param-card">
-          <div class="pk">Index / Lots</div>
-          <div class="pv"><span id="r-index">NIFTY</span> · <span id="r-lots">1</span> Lot</div>
+          <div class="pk">Index / Quantity</div>
+          <div class="pv"><span id="r-index">NIFTY</span> · <span id="r-lots">1</span> Lot (<span id="r-total-qty">65</span> Qty)</div>
         </div>
         <div class="param-card">
-          <div class="pk">SL / Target</div>
-          <div class="pv" id="r-sl-tgt">Dynamic</div>
+          <div class="pk">R:R / SL Protection</div>
+          <div class="pv" id="r-sl-tgt">1:2 · Index Only</div>
         </div>
       </div>
 
@@ -777,26 +777,30 @@
         <input type="hidden" id="selected-strategy" value="strategy_one">
       </div>
       <div class="form-group">
-        <label>Mode</label>
-        <select id="mode" onchange="toggleCustom();saveBotConfig()">
-          <option value="default" id="mode-default-opt">Default (Dynamic SL · 1:2 R:R)</option>
-          <option value="custom">Custom (Fixed SL / Target)</option>
+        <label>Risk-Reward Ratio</label>
+        <select id="risk-reward" onchange="updateParams();saveBotConfig()">
+          <option value="1:1">1:1 (Target = 1× Index Risk)</option>
+          <option value="1:2" selected>1:2 (Target = 2× Index Risk)</option>
+          <option value="1:3">1:3 (Target = 3× Index Risk)</option>
         </select>
       </div>
-      <div id="custom-fields" class="hidden">
-        <div class="form-group">
-          <label id="sl-label">Stop Loss (pts)</label>
-          <input type="number" id="sl" value="10" oninput="updateParams()" onchange="saveBotConfig()">
-        </div>
-        <div class="form-group">
-          <label id="target-label">Target (pts)</label>
-          <input type="number" id="target" value="20" oninput="updateParams()" onchange="saveBotConfig()">
-        </div>
+      <div class="form-group">
+        <label>Stop-Loss Protection Mode</label>
+        <select id="sl-protection" onchange="updateParams();saveBotConfig()">
+          <option value="INDEX_ONLY" selected>Index Only (Default — Exit on Index SL / Target)</option>
+          <option value="OPTION_SL_PROTECTION">Option SL Protection (Index SL/Target + Protective Option SL)</option>
+        </select>
       </div>
       <div class="form-group">
-        <label>Lots</label>
-        <input type="number" id="lots" value="1" min="1" max="20" oninput="updateParams()" onchange="saveBotConfig()">
+        <label>Number of Lots</label>
+        <input type="number" id="lots" value="1" min="1" max="50" oninput="updateParams()" onchange="saveBotConfig()">
+        <small id="qty-calc-hint" style="display:block;margin-top:6px;color:#94a3b8;font-size:.78rem">
+          Exchange Lot Size: <strong id="lot-size-val">65</strong> · Total Quantity: <strong id="total-qty-val">65</strong>
+        </small>
       </div>
+      <input type="hidden" id="mode" value="default">
+      <input type="hidden" id="sl" value="20">
+      <input type="hidden" id="target" value="40">
 
       <div class="btn-row" style="margin-bottom:16px">
         <button class="btn btn-success" onclick="startBot()">▶ Start Bot</button>
@@ -1166,11 +1170,30 @@
       }
     }
 
+    let currentLotSize = 65;
+
+    async function fetchLotSize(idx) {
+      try {
+        const res = await fetch(`/api/lot-size?session_token=${sessionToken}&index=${idx}`);
+        const data = await res.json();
+        if (data.status === 'success' && data.lot_size) {
+          currentLotSize = parseInt(data.lot_size, 10) || currentLotSize;
+        }
+      } catch (e) {
+        currentLotSize = (idx === 'BANKNIFTY') ? 30 : 65;
+      }
+      updateParams();
+    }
+
     async function fetchBotConfig() {
       const idx = document.getElementById('index').value;
+      await fetchLotSize(idx);
       try {
         const res = await fetch(`/api/bot-config?session_token=${sessionToken}&index=${idx}`);
         const data = await res.json();
+        if (data.lot_size) {
+          currentLotSize = parseInt(data.lot_size, 10) || currentLotSize;
+        }
         if (data.trading_mode) {
           selectTradingMode(data.trading_mode, false);
         }
@@ -1178,16 +1201,14 @@
           const cfg = data.config;
           selectStrategy(cfg.strategy_name, false); // false to skip saving during fetch
           if (cfg.trading_mode) selectTradingMode(cfg.trading_mode, false);
-          document.getElementById('mode').value = cfg.mode;
-          document.getElementById('sl').value = cfg.sl_points;
-          document.getElementById('target').value = cfg.target_points;
-          document.getElementById('lots').value = cfg.lots;
+          document.getElementById('risk-reward').value = cfg.risk_reward_ratio || '1:2';
+          document.getElementById('sl-protection').value = cfg.sl_protection_mode || 'INDEX_ONLY';
+          document.getElementById('lots').value = cfg.lots || 1;
         } else {
           // Defaults if no config found
           selectStrategy('strategy_one', false);
-          document.getElementById('mode').value = 'default';
-          document.getElementById('sl').value = 25;
-          document.getElementById('target').value = 50;
+          document.getElementById('risk-reward').value = data.risk_reward_ratio || '1:2';
+          document.getElementById('sl-protection').value = data.sl_protection_mode || 'INDEX_ONLY';
           document.getElementById('lots').value = 1;
         }
         updateStrategyUI();
@@ -1213,10 +1234,9 @@
       const strategy = document.getElementById('selected-strategy').value;
       const trading_mode = document.getElementById('selected-trading-mode').value || 'BUYER';
       const index = document.getElementById('index').value;
-      const mode = document.getElementById('mode').value;
-      const sl = parseInt(document.getElementById('sl').value);
-      const target = parseInt(document.getElementById('target').value);
-      const lots = parseInt(document.getElementById('lots').value);
+      const risk_reward_ratio = document.getElementById('risk-reward').value || '1:2';
+      const sl_protection_mode = document.getElementById('sl-protection').value || 'INDEX_ONLY';
+      const lots = Math.max(1, parseInt(document.getElementById('lots').value) || 1);
 
       updateParams();
 
@@ -1228,10 +1248,12 @@
             session_token: sessionToken,
             strategy,
             trading_mode,
+            risk_reward_ratio,
+            sl_protection_mode,
             index,
-            mode,
-            sl,
-            target,
+            mode: 'default',
+            sl: 20,
+            target: 40,
             lots
           })
         });
@@ -1241,56 +1263,28 @@
     }
 
     function updateStrategyUI() {
-      const strategy = document.getElementById('selected-strategy').value;
-      const modeOpt = document.getElementById('mode-default-opt');
-      const slLabel = document.getElementById('sl-label');
-      const targetLabel = document.getElementById('target-label');
-
-      if (strategy === 'strategy_one') {
-        modeOpt.textContent = "Default (SL 20 pts · Target 40 pts)";
-      } else if (strategy === 'strategy_three') {
-        modeOpt.textContent = "Default (SL 10 pts · Target 40 pts)";
-      } else {
-        modeOpt.textContent = "Default (Dynamic SL · 1:2 R:R)";
-      }
-
-      slLabel.textContent = "Stop Loss (Premium Points)";
-      targetLabel.textContent = "Target (Premium Points)";
-
-      toggleCustom();
-      updateParams();
-    }
-
-    function toggleCustom() {
-      const c = document.getElementById('mode').value === 'custom';
-      document.getElementById('custom-fields').classList.toggle('hidden', !c);
       updateParams();
     }
 
     function updateParams() {
       const strategy = document.getElementById('selected-strategy').value;
-      const mode = document.getElementById('mode').value;
-      const sl = document.getElementById('sl').value;
-      const tgt = document.getElementById('target').value;
+      const rr = document.getElementById('risk-reward').value || '1:2';
+      const prot = document.getElementById('sl-protection').value || 'INDEX_ONLY';
+      const lots = Math.max(1, parseInt(document.getElementById('lots').value) || 1);
+      const totalQty = lots * currentLotSize;
 
       let stratName = 'Strategy One';
       if (strategy === 'strategy_two') stratName = 'Strategy Two';
       else if (strategy === 'strategy_three') stratName = 'Strategy Three';
       document.getElementById('r-strategy').textContent = stratName;
       document.getElementById('r-index').textContent = document.getElementById('index').value;
-      document.getElementById('r-lots').textContent = document.getElementById('lots').value;
+      document.getElementById('r-lots').textContent = lots;
+      document.getElementById('r-total-qty').textContent = totalQty;
+      document.getElementById('lot-size-val').textContent = currentLotSize;
+      document.getElementById('total-qty-val').textContent = totalQty;
 
-      if (mode === 'default') {
-        if (strategy === 'strategy_one') {
-          document.getElementById('r-sl-tgt').textContent = '20 / 40 (Premium)';
-        } else if (strategy === 'strategy_three') {
-          document.getElementById('r-sl-tgt').textContent = '10 / 40 (Premium)';
-        } else {
-          document.getElementById('r-sl-tgt').textContent = 'Dynamic (Premium)';
-        }
-      } else {
-        document.getElementById('r-sl-tgt').textContent = `${sl} / ${tgt} (Premium)`;
-      }
+      const protLabel = prot === 'OPTION_SL_PROTECTION' ? 'Option SL Protection' : 'Index Only';
+      document.getElementById('r-sl-tgt').textContent = `${rr} · ${protLabel}`;
     }
 
     // ── Bot control ─────────────────────────────────────────────
@@ -1298,21 +1292,43 @@
       const strategy = document.getElementById('selected-strategy').value;
       const trading_mode = document.getElementById('selected-trading-mode').value || 'BUYER';
       const index = document.getElementById('index').value;
-      const mode = document.getElementById('mode').value;
-      const lots = parseInt(document.getElementById('lots').value);
-      const sl = parseInt(document.getElementById('sl').value);
-      const target = parseInt(document.getElementById('target').value);
+      const risk_reward_ratio = document.getElementById('risk-reward').value || '1:2';
+      const sl_protection_mode = document.getElementById('sl-protection').value || 'INDEX_ONLY';
+      const lots = Math.max(1, parseInt(document.getElementById('lots').value) || 1);
+      const totalQty = lots * currentLotSize;
 
       let stratLabel = 'Strategy One';
       if (strategy === 'strategy_two') stratLabel = 'Strategy Two';
       else if (strategy === 'strategy_three') stratLabel = 'Strategy Three';
 
-      const msg = `Deploy bot?\n\nTrading Mode: ${trading_mode}\nStrategy: ${stratLabel}\nIndex: ${index}\nLots: ${lots}\nMode: ${mode === 'custom' ? `Custom (SL:${sl} / Target:${target} Premium Pts)` : 'Default'}`;
+      const protLabel = sl_protection_mode === 'OPTION_SL_PROTECTION' ? 'Option SL Protection' : 'Index Only (Default)';
+      const msg =
+        `Deploy bot with these settings?\n\n` +
+        `Selected Index: ${index}\n` +
+        `Number of Lots: ${lots}\n` +
+        `Exchange Lot Size: ${currentLotSize}\n` +
+        `Total Quantity: ${totalQty}\n` +
+        `Strategy: ${stratLabel}\n` +
+        `Trading Mode: ${trading_mode}\n` +
+        `Risk-Reward: ${risk_reward_ratio}\n` +
+        `SL Protection: ${protLabel}\n` +
+        `Option Premium Range: ₹180 – ₹220 (Highest Eligible)`;
       if (!confirm(msg)) return;
       try {
         const res = await fetch(`/start-bot`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ session_token: sessionToken, strategy, trading_mode, mode, sl, target, index, lots })
+          body: JSON.stringify({
+            session_token: sessionToken,
+            strategy,
+            trading_mode,
+            risk_reward_ratio,
+            sl_protection_mode,
+            mode: 'default',
+            sl: 20,
+            target: 40,
+            index,
+            lots
+          })
         });
         const data = await res.json();
         showMsg('bot-msg', data.status || data.error, !data.status);
@@ -1435,20 +1451,26 @@
             const partialInfo = (t.executed_exit_qty > 0)
               ? `<br><small style="color:#fcd34d">Exited ${t.executed_exit_qty} / ${t.executed_entry_qty}</small>`
               : '';
+            const idxInfo = t.index_entry_price != null
+              ? `${Number(t.index_entry_price).toFixed(2)} / ${t.index_sl != null ? Number(t.index_sl).toFixed(2) : '—'} / ${t.index_target != null ? Number(t.index_target).toFixed(2) : '—'}`
+              : '—';
+            const protLabel = t.sl_protection_mode === 'OPTION_SL_PROTECTION'
+              ? `Option SL${t.protective_option_sl != null ? ' (₹' + Number(t.protective_option_sl).toFixed(2) + ')' : ''}`
+              : 'Index Only';
             return `<tr>
-              <td><strong>${escapeHtml(t.symbol)}</strong>${partialInfo}</td>
+              <td><strong>${escapeHtml(t.symbol)}</strong>${partialInfo}<br><small style="color:#64748b">${escapeHtml(t.index_name || '')} · ${escapeHtml(t.strategy_name || '')}</small></td>
               <td><span class="pill ${t.trading_mode === 'SELLER' ? 'pill-warn' : 'pill-ok'}">${escapeHtml(t.trading_mode)} (${escapeHtml(t.entry_side)})</span></td>
               <td>${t.remaining_qty} / ${t.executed_entry_qty}</td>
               <td>₹${Number(t.executed_price || 0).toFixed(2)}</td>
               <td>${t.current_ltp != null ? '₹' + Number(t.current_ltp).toFixed(2) : '—'}</td>
-              <td>₹${Number(t.sl || 0).toFixed(2)} / ₹${Number(t.target || 0).toFixed(2)}</td>
+              <td>${idxInfo}<br><small style="color:#94a3b8">${escapeHtml(t.risk_reward_ratio || '1:2')} · ${escapeHtml(protLabel)}</small></td>
               <td class="${uCls}">${formatInr(uPnl)}</td>
-              <td class="${rCls}">${t.executed_exit_qty > 0 ? formatInr(rPnl) : '—'}</td>
+              <td><span class="pill">${escapeHtml(t.status || 'OPEN')}</span></td>
             </tr>`;
           }).join('');
           openWrap.innerHTML = `<table class="trades-table">
             <thead><tr>
-              <th>Symbol</th><th>Mode</th><th>Rem / Entry Qty</th><th>Entry</th><th>LTP</th><th>SL / Target</th><th>Unrealized</th><th>Partial Realized</th>
+              <th>Contract</th><th>Mode</th><th>Rem / Entry Qty</th><th>Entry</th><th>LTP</th><th>Index Entry / SL / Tgt</th><th>Unrealized</th><th>Status</th>
             </tr></thead>
             <tbody>${rows}</tbody>
           </table>`;
