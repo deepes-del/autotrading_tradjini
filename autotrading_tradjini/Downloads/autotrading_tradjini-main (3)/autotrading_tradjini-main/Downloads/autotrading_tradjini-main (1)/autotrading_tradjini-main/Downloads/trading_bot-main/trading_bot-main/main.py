@@ -1373,12 +1373,12 @@ def _run_bot_logic(user_config: dict) -> None:
 
         setup = get_setup(user_id)
 
-        # ── Expire stale setup (30 mins) ──────────────────────
-        if setup:
+        # ── Expire stale setup (next 5m candle window = 605s) ───
+        if setup and user_strategy in ["strategy_one", "strategy_two"]:
             s_time_dt = setup['time']
             time_diff = (ist_now.replace(tzinfo=None) - s_time_dt.replace(tzinfo=None)).total_seconds()
-            if time_diff > 1800:
-                add_log(user_id, "⏳ Setup expired (30 mins). Clearing.")
+            if time_diff > 605:
+                add_log(user_id, "♻️ Setup expired — trigger candle ended without breakdown")
                 clear_setup(user_id)
                 setup = None
 
@@ -1513,13 +1513,20 @@ def _run_bot_logic(user_config: dict) -> None:
 
         # ── Entry phase (triggered by central signals) ─────────
         if active_trade is None:
+            signal = data_fetcher.SHARED_SIGNALS.get(user_index, {}).get(user_strategy)
             if user_strategy in ["strategy_one", "strategy_two"] and setup:
-                if time.time() - last_log_time > 300:
+                shared_setup = data_fetcher.SHARED_SETUPS.get(user_index, {}).get(user_strategy)
+                s_time_dt = setup['time']
+                setup_age = (ist_now.replace(tzinfo=None) - s_time_dt.replace(tzinfo=None)).total_seconds()
+                has_pending_signal = signal is not None and signal["timestamp"] > last_processed_signal_time
+                if (shared_setup is None and not has_pending_signal) or setup_age > 605:
+                    clear_setup(user_id)
+                    setup = None
+                    add_log(user_id, "♻️ Setup expired — trigger candle ended without breakdown")
+                elif time.time() - last_log_time > 300:
                     add_log(user_id, f"🧠 Active Setup:\nWatching breakdown below {setup['low']:.2f}")
                     add_log(user_id, "⏳ Monitoring price...")
                     last_log_time = time.time()
-
-            signal = data_fetcher.SHARED_SIGNALS.get(user_index, {}).get(user_strategy)
             if signal is not None:
                 if signal["timestamp"] > last_processed_signal_time:
                     ist_now = datetime.datetime.now(config.TIMEZONE)

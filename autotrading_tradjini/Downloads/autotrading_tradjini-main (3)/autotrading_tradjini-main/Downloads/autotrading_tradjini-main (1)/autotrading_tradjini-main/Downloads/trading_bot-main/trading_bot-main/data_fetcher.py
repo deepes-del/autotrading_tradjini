@@ -440,6 +440,94 @@ def _fetch_option_ltp_raw(user_id: str, symboltoken: str, symbol: str) -> float 
     return None
 
 
+def _fetch_index_ltp_broker(index_name: str) -> float | None:
+    """
+    Fetch real-time index LTP from Tradejini /api/mkt-data/chart/interval-data (1m bars).
+    Uses a short timeout=5 and at most 1 retry so it never stalls _market_data_engine_loop.
+    Returns float(bars[-1][4]) or None on failure/no active session.
+    """
+    idx = (index_name or "").upper().strip()
+    token = (INDEX_MAP.get(idx) or {}).get("token")
+    if not token:
+        expected_yf = "^NSEI" if idx == "NIFTY" else ("^NSEBANK" if idx == "BANKNIFTY" else None)
+        for tok, yf_sym in INDEX_YF_MAP.items():
+            if yf_sym == expected_yf:
+                token = tok
+                break
+    if not token:
+        return None
+
+    import order_manager
+    user_id = order_manager._get_any_active_user_id()
+    if not user_id:
+        return None
+
+    from session_manager import is_account_approved
+    if not is_account_approved(user_id):
+        return None
+
+    now_ts = int(time.time())
+    url = f"{BASE_URL}/api/mkt-data/chart/interval-data"
+    params = {
+        "id": token,
+        "interval": "1",
+        "from": now_ts - 600,
+        "to": now_ts,
+    }
+
+    for attempt in range(2):
+        try:
+            response = requests.get(
+                url, headers=_headers(user_id), params=params, timeout=5
+            )
+            if response.status_code == 200:
+                res = response.json()
+                bars = res.get("d", {}).get("bars", [])
+                if bars:
+                    return float(bars[-1][4])
+            elif _is_auth_error(response):
+                logging.warning(f"[SESSION EXPIRED] User: {user_id} in index broker LTP fetch")
+                from session_manager import attempt_broker_auto_login
+                if attempt_broker_auto_login(user_id):
+                    response = requests.get(
+                        url, headers=_headers(user_id), params=params, timeout=5
+                    )
+                    if response.status_code == 200:
+                        res = response.json()
+                        bars = res.get("d", {}).get("bars", [])
+                        if bars:
+                            return float(bars[-1][4])
+                _handle_401(user_id, url)
+                break
+            else:
+                logging.warning(f"[INDEX LTP FETCH] Status={response.status_code} index={idx} token={token}")
+        except Exception as e:
+            logging.warning(f"[INDEX LTP EXCEPTION] index={idx} token={token} attempt={attempt + 1}/2: {e}")
+
+        if attempt == 0:
+            time.sleep(0.3)
+
+    return None
+
+
+def _fetch_index_ltp_with_fallback(index_name: str, ticker: str) -> float | None:
+    """
+    Fetch real-time index LTP from Tradejini first; only fall back to yfinance 1m
+    when Tradejini returns None.
+    """
+    live_ltp = _fetch_index_ltp_broker(index_name)
+    if live_ltp is not None:
+        return live_ltp
+
+    df_1m = safe_yf_download(ticker, interval="1m", period="5d")
+    if df_1m is not None and not df_1m.empty:
+        if isinstance(df_1m.columns, pd.MultiIndex):
+            df_1m.columns = df_1m.columns.get_level_values(0)
+        if "Close" in df_1m.columns and not df_1m["Close"].dropna().empty:
+            return float(df_1m["Close"].dropna().iloc[-1])
+    return None
+
+
 def _append_new_5m_candles(current_df: pd.DataFrame, new_candles: pd.DataFrame) -> pd.DataFrame:
     """
     Sequentially compute EMA5 and EMA21 for `new_candles` and append them to `current_df`
@@ -580,14 +668,7 @@ def _market_data_engine_loop():
                         any_index_updated = True
 
                 df_5m_new = safe_yf_download(ticker, interval="5m", period="5d")
-                df_1m = safe_yf_download(ticker, interval="1m", period="5d")
-
-                live_ltp = None
-                if df_1m is not None and not df_1m.empty:
-                    if isinstance(df_1m.columns, pd.MultiIndex):
-                        df_1m.columns = df_1m.columns.get_level_values(0)
-                    if "Close" in df_1m.columns and not df_1m["Close"].dropna().empty:
-                        live_ltp = float(df_1m["Close"].dropna().iloc[-1])
+                live_ltp = _fetch_index_ltp_with_fallback(index_name, ticker)
 
                 fetch_succeeded = (df_5m_new is not None and not df_5m_new.empty) or (live_ltp is not None)
 
@@ -997,8 +1078,9 @@ def _update_shared_setup_and_signals(
             now_ist = datetime.datetime.now(ist).replace(tzinfo=None)
 
             time_diff = (now_ist - s_time_naive).total_seconds()
-            if time_diff > 1800:
-                logging.info(f"[MARKET ENGINE] Setup expired for {index_name} {strategy}. Clearing.")
+            max_setup_age = 605 if strategy in ("strategy_one", "strategy_two") else 1800
+            if time_diff > max_setup_age:
+                logging.info(f"[MARKET ENGINE] Setup expired for {index_name} {strategy} (next candle window ended). Clearing.")
                 SHARED_SETUPS[index_name][strategy] = None
                 setup = None
 
