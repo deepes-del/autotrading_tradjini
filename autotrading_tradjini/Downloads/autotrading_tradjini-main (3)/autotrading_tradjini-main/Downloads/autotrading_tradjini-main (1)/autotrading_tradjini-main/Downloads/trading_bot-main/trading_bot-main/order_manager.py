@@ -316,7 +316,7 @@ def _get_spot_yfinance(ticker_symbol: str) -> float | None:
     """Fetch current index spot via bounded-timeout safe_yf_download. Used at startup/build time only."""
     try:
         import data_fetcher
-        df = data_fetcher.safe_yf_download(ticker_symbol, interval="1m", period="1d", retries=2, delay=1, timeout=10)
+        df = data_fetcher.safe_yf_download(ticker_symbol, interval="1m", period="5d", retries=2, delay=1, timeout=10)
         if df is not None and not df.empty:
             if isinstance(df.columns, pd.MultiIndex):
                 df.columns = df.columns.get_level_values(0)

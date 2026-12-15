@@ -23,8 +23,6 @@ import threading
 import strategy_three
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 
-_YF_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="yf-dl")
-
 MARKET_DATA_HEALTH = {
     "NIFTY": {
         "last_success_ts": 0.0,
@@ -537,8 +535,8 @@ def _market_data_engine_loop():
                             MARKET_DATA_HEALTH[index_name]["last_error"] = None
                         any_index_updated = True
 
-                df_5m_new = safe_yf_download(ticker, interval="5m", period="1d")
-                df_1m = safe_yf_download(ticker, interval="1m", period="1d")
+                df_5m_new = safe_yf_download(ticker, interval="5m", period="5d")
+                df_1m = safe_yf_download(ticker, interval="1m", period="5d")
 
                 live_ltp = None
                 if df_1m is not None and not df_1m.empty:
@@ -1036,9 +1034,13 @@ def safe_yf_download(
     timeout: int = 10,
 ) -> pd.DataFrame:
     """
-    Wrapper around yf.download with explicit request timeout, hard future timeout,
-    and bounded retries so an external stall can never hang the market-data engine.
+    Wrapper around yf.download with threads=False, per-attempt bounded executor,
+    hard future timeout, and bounded retries so an external stall or nested
+    multitasking lock can never deadlock or starve the market-data engine.
     """
+    if period == "1d" and interval in ("1m", "2m", "5m", "15m"):
+        period = "5d"
+
     def _do_download():
         try:
             return yf.download(
@@ -1046,15 +1048,17 @@ def safe_yf_download(
                 interval=interval,
                 period=period,
                 progress=False,
+                threads=False,
                 timeout=timeout,
             )
         except TypeError:
-            # Fallback if an older/mocked yf.download doesn't accept `timeout`
+            # Fallback if an older/mocked yf.download doesn't accept `threads` or `timeout`
             return yf.download(ticker, interval=interval, period=period, progress=False)
 
     for attempt in range(1, retries + 1):
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="yf-dl")
         try:
-            future = _YF_EXECUTOR.submit(_do_download)
+            future = executor.submit(_do_download)
             df = future.result(timeout=timeout + 3)
         except FuturesTimeoutError:
             logging.warning(
@@ -1070,6 +1074,8 @@ def safe_yf_download(
                 f"Exception: {exc}"
             )
             df = pd.DataFrame()
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
         if df is not None and not df.empty:
             logging.info(
@@ -1251,7 +1257,7 @@ def update_hybrid_ema(
             df_new = cached_data['df']
         else:
             try:
-                df_new = safe_yf_download(ticker, interval="5m", period="1d")
+                df_new = safe_yf_download(ticker, interval="5m", period="5d")
 
                 if df_new.empty:
                     # All retries exhausted – attempt fallback to last valid data
