@@ -440,6 +440,50 @@ def _fetch_option_ltp_raw(user_id: str, symboltoken: str, symbol: str) -> float 
     return None
 
 
+def _append_new_5m_candles(current_df: pd.DataFrame, new_candles: pd.DataFrame) -> pd.DataFrame:
+    """
+    Sequentially compute EMA5 and EMA21 for `new_candles` and append them to `current_df`
+    using pd.concat (safe under Pandas 3.x CoW and strict dtype rules).
+    """
+    if new_candles is None or new_candles.empty:
+        return current_df
+
+    k5 = 2 / (5 + 1)
+    k21 = 2 / (21 + 1)
+    last_ema5 = float(current_df['EMA5'].iloc[-1])
+    last_ema21 = float(current_df['EMA21'].iloc[-1]) if 'EMA21' in current_df.columns else None
+
+    new_rows = []
+    new_indices = []
+    for idx, row in new_candles.iterrows():
+        close_val = float(row['close'])
+        new_ema5 = (close_val * k5) + (last_ema5 * (1 - k5))
+        if last_ema21 is not None:
+            new_ema21 = (close_val * k21) + (last_ema21 * (1 - k21))
+        else:
+            new_ema21 = close_val
+
+        last_ema5 = new_ema5
+        last_ema21 = new_ema21
+
+        ts_ist = row['timestamp_ist'] if 'timestamp_ist' in row else idx
+        new_indices.append(ts_ist)
+        new_rows.append({
+            'open': float(row['open']),
+            'high': float(row['high']),
+            'low': float(row['low']),
+            'close': close_val,
+            'volume': float(row['volume']) if 'volume' in row else 0.0,
+            'timestamp_ist': ts_ist,
+            'EMA5': new_ema5,
+            'EMA21': new_ema21,
+        })
+
+    new_df_block = pd.DataFrame(new_rows, index=pd.Index(new_indices, name=current_df.index.name))
+    new_df_block = new_df_block.reindex(columns=current_df.columns)
+    return pd.concat([current_df, new_df_block])
+
+
 def _market_data_engine_loop():
     import strategy_one
     import strategy_two
@@ -572,22 +616,7 @@ def _market_data_engine_loop():
                             last_global_ts = current_df['timestamp_ist'].iloc[-1]
                             new_candles = df_5m_new[df_5m_new['timestamp_ist'] > last_global_ts]
                             if not new_candles.empty:
-                                k5 = 2 / (5 + 1)
-                                k21 = 2 / (21 + 1)
-                                for idx, row in new_candles.iterrows():
-                                    last_ema5 = current_df['EMA5'].iloc[-1]
-                                    new_ema5  = (row['close'] * k5) + (last_ema5 * (1 - k5))
-
-                                    if 'EMA21' in current_df.columns:
-                                        last_ema21 = current_df['EMA21'].iloc[-1]
-                                        new_ema21 = (row['close'] * k21) + (last_ema21 * (1 - k21))
-                                    else:
-                                        new_ema21 = row['close']
-
-                                    row = row.copy()
-                                    row['EMA5'] = new_ema5
-                                    row['EMA21'] = new_ema21
-                                    current_df.loc[idx] = row
+                                current_df = _append_new_5m_candles(current_df, new_candles)
                                 MARKET_DATA_CACHE[index_name] = current_df
                                 _yf_last_valid[ticker] = current_df
                                 MARKET_DATA_HEALTH[index_name]["last_candle_ts"] = current_df['timestamp_ist'].iloc[-1]
@@ -927,7 +956,7 @@ def _market_data_engine_loop():
                             logging.error(f"[STRATEGY THREE ERROR] Exception: {ex}", exc_info=True)
 
         except Exception as err:
-            logging.error(f"[MARKET ENGINE] Error in loop: {err}", exc_info=True)
+            logging.exception(f"[MARKET ENGINE ERROR] Error in loop: {err}")
 
 
 def _update_shared_setup_and_signals(
