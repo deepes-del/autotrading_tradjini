@@ -1259,13 +1259,17 @@ def _run_bot_logic(user_config: dict) -> None:
             add_log(user_id, "Bot stopped by user request.")
             break
 
-        # ── Centralized user safety status check (cached in session_manager) ──
+        # ── Centralized user safety status check (non-blocking while active_trade is open) ──
         import session_manager
-        acct_status = session_manager.get_account_status(user_id)
+        status_row = session_manager.get_cached_user_status(user_id)
+        if active_trade is not None and status_row is not None and status_row.get("status"):
+            acct_status = str(status_row.get("status")).strip().lower()
+        else:
+            acct_status = session_manager.get_account_status(user_id)
+            status_row = session_manager.get_cached_user_status(user_id)
         if acct_status != "approved":
             add_log(user_id, f"🚫 Account status is '{acct_status}' — bot terminating.")
             break
-        status_row = session_manager.get_cached_user_status(user_id)
         if status_row is not None and not status_row.get("bot_running", True):
             add_log(user_id, "⏹️ bot_running=False detected in DB — stopping.")
             break
@@ -1527,6 +1531,13 @@ def _run_bot_logic(user_config: dict) -> None:
                     add_log(user_id, f"🧠 Active Setup:\nWatching breakdown below {setup['low']:.2f}")
                     add_log(user_id, "⏳ Monitoring price...")
                     last_log_time = time.time()
+            elif user_strategy in ["strategy_one", "strategy_two"] and (time.time() - last_log_time > 300):
+                fresh, fresh_reason = data_fetcher.is_market_data_fresh(user_index)
+                if not fresh:
+                    add_log(user_id, f"⚠️ Market data stale ({fresh_reason}) — waiting for fresh candles...")
+                else:
+                    add_log(user_id, "⏳ Waiting for next completed 5m candle...")
+                last_log_time = time.time()
             if signal is not None:
                 if signal["timestamp"] > last_processed_signal_time:
                     ist_now = datetime.datetime.now(config.TIMEZONE)

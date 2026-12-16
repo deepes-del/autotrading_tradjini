@@ -1512,26 +1512,44 @@
     setInterval(() => fetchTrades(false), 30000);
 
     // ── Live logs ───────────────────────────────────────────────
-    let lastLogCount = 0;
+    let lastLogSig = '';
     async function fetchLogs() {
       // Only poll when we have a session AND the bot-card is visible
       if (!sessionToken) return;
       const botCard = document.getElementById('bot-card');
       if (!botCard || botCard.classList.contains('hidden')) return;
+      const box = document.getElementById('logs-box');
       try {
         const res = await fetch(`/logs?session_token=${sessionToken}`);
         const data = await res.json();
+        if (data.error) {
+          const errSig = 'ERR|' + data.error;
+          if (errSig !== lastLogSig) {
+            lastLogSig = errSig;
+            box.innerHTML += `<div class="log-line err">⚠ Dashboard log error: ${escapeHtml(data.error)}</div>`;
+            box.scrollTop = box.scrollHeight;
+          }
+          return;
+        }
         if (!data.logs) return;
-        const box = document.getElementById('logs-box');
-        if (data.logs.length !== lastLogCount) {
-          lastLogCount = data.logs.length;
+        const len = data.logs.length;
+        const logSig = len + '|' + (data.logs[0] || '') + '|' + (data.logs[len - 1] || '');
+        if (logSig !== lastLogSig) {
+          lastLogSig = logSig;
           box.innerHTML = data.logs.map(l => {
-            const isErr = l.toLowerCase().includes('error') || l.includes('🛑');
-            return `<div class="log-line${isErr ? ' err' : ''}">▶ ${l}</div>`;
+            const isErr = l.toLowerCase().includes('error') || l.includes('🛑') || l.includes('⚠️') || l.includes('🚨');
+            return `<div class="log-line${isErr ? ' err' : ''}">▶ ${escapeHtml(l)}</div>`;
           }).join('');
           box.scrollTop = box.scrollHeight;
         }
-      } catch (e) { }
+      } catch (e) {
+        const netSig = 'NET_ERR';
+        if (netSig !== lastLogSig && box) {
+          lastLogSig = netSig;
+          box.innerHTML += `<div class="log-line err">⚠ Unable to reach server for live logs. Retrying...</div>`;
+          box.scrollTop = box.scrollHeight;
+        }
+      }
     }
     setInterval(fetchLogs, 2000);
   </script>

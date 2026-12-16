@@ -171,7 +171,7 @@ STRATEGY_THREE_STATE = {
     }
 }
 
-market_cache_lock = threading.Lock()
+market_cache_lock = threading.RLock()
 _engine_started = False
 _engine_lock = threading.Lock()
 
@@ -386,6 +386,22 @@ def _option_ltp_engine_loop():
         time.sleep(1)
 
 
+from contextlib import contextmanager
+
+_option_scan_tls = threading.local()
+
+
+@contextmanager
+def _fast_option_scan():
+    """Temporarily use fast single-attempt 2.5s timeout during 30-strike option scanning."""
+    prev = getattr(_option_scan_tls, "fast", False)
+    _option_scan_tls.fast = True
+    try:
+        yield
+    finally:
+        _option_scan_tls.fast = prev
+
+
 def _fetch_option_ltp_raw(user_id: str, symboltoken: str, symbol: str) -> float | None:
     from session_manager import is_account_approved
     if not is_account_approved(user_id):
@@ -402,13 +418,17 @@ def _fetch_option_ltp_raw(user_id: str, symboltoken: str, symbol: str) -> float 
         "to": now_ts,
     }
 
-    # Standard retry delays: 2s after 1st attempt, 5s after 2nd attempt. Max 3 attempts total.
-    delays = [2, 5]
-    for attempt in range(1, 4):
+    fast_scan = bool(getattr(_option_scan_tls, "fast", False))
+    req_timeout = 2.5 if fast_scan else 5
+    max_attempts = 1 if fast_scan else 3
+
+    # Bounded retry delays: 0.5s after 1st attempt, 1.0s after 2nd attempt.
+    delays = [0.5, 1.0]
+    for attempt in range(1, max_attempts + 1):
         try:
             _log_auth_check(user_id, "market_data")
             response = requests.get(
-                url, headers=_headers(user_id), params=params, timeout=10
+                url, headers=_headers(user_id), params=params, timeout=req_timeout
             )
             if response.status_code == 200:
                 res = response.json()
@@ -421,7 +441,7 @@ def _fetch_option_ltp_raw(user_id: str, symboltoken: str, symbol: str) -> float 
                 if attempt_broker_auto_login(user_id):
                     # Retry once with fresh token
                     response = requests.get(
-                        url, headers=_headers(user_id), params=params, timeout=10
+                        url, headers=_headers(user_id), params=params, timeout=req_timeout
                     )
                     if response.status_code == 200:
                         res = response.json()
@@ -435,7 +455,7 @@ def _fetch_option_ltp_raw(user_id: str, symboltoken: str, symbol: str) -> float 
         except Exception as e:
             logging.error(f"[FETCH EXCEPTION] token={symbol_id} | attempt={attempt} | {e}")
 
-        if attempt < 3:
+        if attempt < max_attempts:
             time.sleep(delays[attempt - 1])
     return None
 
@@ -1093,30 +1113,8 @@ def _update_shared_setup_and_signals(
 
                 logging.info(f"[MARKET ENGINE] Breakdown triggered for {index_name} {strategy} at {live_ltp:.2f}")
 
-                # ── Central Instrument Selection (PE for Buyer, CE for Seller) ──
-                import order_manager
-                opt_tok, opt_sym, option_ltp = None, None, None
-                ce_tok, ce_sym, ce_ltp = None, None, None
-                user_id = order_manager._get_any_active_user_id()
-                if user_id:
-                    opt_tok, opt_sym, option_ltp = order_manager.select_atm_option(
-                        user_id=user_id,
-                        index_ltp=live_ltp,
-                        index_name=index_name,
-                        option_type="PE"
-                    )
-                    ce_tok, ce_sym, ce_ltp = order_manager.select_atm_option(
-                        user_id=user_id,
-                        index_ltp=live_ltp,
-                        index_name=index_name,
-                        option_type="CE"
-                    )
-
-                if opt_tok or ce_tok:
-                    logging.info(f"[MARKET ENGINE] Central instruments selected: PE={opt_sym}({opt_tok}), CE={ce_sym}({ce_tok})")
-                else:
-                    logging.error(f"[MARKET ENGINE] Central instrument selection FAILED for {index_name} {strategy}")
-
+                # Do NOT make blocking broker/Supabase HTTP calls while holding market_cache_lock;
+                # per-user option selection (₹180–₹220) runs in main.resolve_option_for_mode.
                 SHARED_SIGNALS[index_name][strategy] = {
                     "symbol": index_name,
                     "direction": "PE",
@@ -1124,13 +1122,10 @@ def _update_shared_setup_and_signals(
                     "strategy": strategy,
                     "timestamp": time.time(),
                     "setup": setup,
-                    "opt_tok": opt_tok,
-                    "opt_sym": opt_sym,
-                    "option_ltp": option_ltp,
-                    "options": {
-                        "PE": {"opt_tok": opt_tok, "opt_sym": opt_sym, "option_ltp": option_ltp},
-                        "CE": {"opt_tok": ce_tok, "opt_sym": ce_sym, "option_ltp": ce_ltp},
-                    },
+                    "opt_tok": None,
+                    "opt_sym": None,
+                    "option_ltp": None,
+                    "options": {},
                 }
                 # Clear the setup once triggered
                 SHARED_SETUPS[index_name][strategy] = None

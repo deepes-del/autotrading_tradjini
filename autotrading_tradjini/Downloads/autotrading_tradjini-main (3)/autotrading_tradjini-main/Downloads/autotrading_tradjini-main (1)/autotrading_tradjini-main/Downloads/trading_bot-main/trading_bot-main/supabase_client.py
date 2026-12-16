@@ -2,26 +2,107 @@ import logging
 import re
 import time
 import threading
-from supabase import create_client, Client
+import httpx
+from supabase import create_client, Client, ClientOptions
 
 SUPABASE_URL = "https://facixicwwdoxrrowlosy.supabase.co"
 SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZhY2l4aWN3d2RveHJyb3dsb3N5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzU5MDI4MDYsImV4cCI6MjA5MTQ3ODgwNn0.i7XKXBjOxKZ8eJ1vr3ietK6qNEe9PkNRNhCOqnVmg2I"
 
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+SUPABASE_CONNECT_TIMEOUT = 3.0
+SUPABASE_READ_TIMEOUT = 6.0
+SUPABASE_WRITE_TIMEOUT = 6.0
+SUPABASE_POOL_TIMEOUT = 3.0
+
+_client_lock = threading.Lock()
+_http_client: httpx.Client | None = None
+
+
+def _build_supabase_client() -> tuple[Client, httpx.Client]:
+    """Create a Supabase client with bounded HTTP/1.1 timeouts and pool limits."""
+    http_client = httpx.Client(
+        timeout=httpx.Timeout(
+            connect=SUPABASE_CONNECT_TIMEOUT,
+            read=SUPABASE_READ_TIMEOUT,
+            write=SUPABASE_WRITE_TIMEOUT,
+            pool=SUPABASE_POOL_TIMEOUT,
+        ),
+        limits=httpx.Limits(
+            max_connections=20,
+            max_keepalive_connections=5,
+            keepalive_expiry=15.0,
+        ),
+        http2=False,
+    )
+    options = ClientOptions(
+        postgrest_client_timeout=int(SUPABASE_READ_TIMEOUT),
+        storage_client_timeout=10,
+        function_client_timeout=5,
+        httpx_client=http_client,
+    )
+    return create_client(SUPABASE_URL, SUPABASE_KEY, options=options), http_client
+
+
+_current_client: Client
+_current_client, _http_client = _build_supabase_client()
+
+
+class _SupabaseProxy:
+    """
+    Thread-safe proxy so all modules importing `from supabase_client import supabase`
+    automatically pick up the refreshed Client after `reset_supabase_client()`.
+    """
+
+    def __getattr__(self, name: str):
+        return getattr(_current_client, name)
+
+
+supabase: Client = _SupabaseProxy()  # type: ignore[assignment]
+
+
+def get_supabase() -> Client:
+    return _current_client
+
+
+def reset_supabase_client() -> None:
+    """Recreate the Supabase client without closing in-flight sibling requests."""
+    global _current_client, _http_client
+    with _client_lock:
+        if not isinstance(supabase, _SupabaseProxy):
+            return
+        try:
+            _current_client, _http_client = _build_supabase_client()
+            logging.warning("[SUPABASE] Recreated Supabase HTTP client after transport failure.")
+        except Exception as exc:
+            logging.error(f"[SUPABASE] Failed recreating client: {exc}")
+
 
 _MISSING_COLUMNS_CACHE: dict[str, set[str]] = {}
 _missing_cols_lock = threading.Lock()
+
+_RETRYABLE_ERROR_TOKENS = (
+    "connectionterminated",
+    "remoteprotocolerror",
+    "server disconnected",
+    "remotedisconnected",
+    "connection reset",
+    "connection refused",
+    "broken pipe",
+    "readtimeout",
+    "connecttimeout",
+    "pooltimeout",
+    "timeout",
+)
 
 # ── Retry wrapper for all Supabase operations ────────────────
 
 def supabase_retry(operation, *args, retries=2, **kwargs):
     """
-    Execute a Supabase operation with retry logic.
+    Execute a Supabase operation with bounded retry + client pool reset.
     Total attempts: 3 (Initial attempt + max 2 retries).
-    Delays: 2s after 1st attempt, 5s after 2nd attempt.
+    Delays: 0.5s after 1st attempt, 1.0s after 2nd attempt.
     """
     import datetime
-    delays = [2, 5]
+    delays = [0.5, 1.0]
     last_exc = None
     total_attempts = 1 + retries
     op_name = getattr(operation, '__name__', 'anonymous_callable')
@@ -36,23 +117,18 @@ def supabase_retry(operation, *args, retries=2, **kwargs):
             return result
         except Exception as e:
             err_str = str(e)
+            err_low = err_str.lower()
             timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
             retry_count = attempt - 1
             logging.warning(
                 f"[SUPABASE ERROR] Operation: {op_name} | Error: {err_str} | Timestamp: {timestamp} | Retry Count: {retry_count}"
             )
 
-            # Check if retryable error
-            if any(token in err_str for token in (
-                "ConnectionTerminated",
-                "RemoteProtocolError",
-                "Server disconnected",
-                "connection reset",
-                "connection refused",
-                "timeout",
-            )):
+            # Check if retryable transport/timeout error
+            if any(token in err_low for token in _RETRYABLE_ERROR_TOKENS):
                 last_exc = e
                 if attempt < total_attempts:
+                    reset_supabase_client()
                     sleep_time = delays[attempt - 1]
                     logging.info(f"[SUPABASE RETRY] Sleeping {sleep_time}s before retry {attempt}...")
                     time.sleep(sleep_time)

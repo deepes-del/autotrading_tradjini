@@ -703,24 +703,34 @@ def select_option_by_premium_range(
 
     import data_fetcher
     eligible: list[dict] = []
-    for _, strike_val, entry in scan_list:
-        tok = str(entry.get("token") or "")
-        sym = str(entry.get("symbol") or "")
-        exp = entry.get("expiry")
-        if not tok or not sym:
-            continue
-        live_ltp = data_fetcher._fetch_option_ltp_raw(user_id, tok, sym)
-        if live_ltp is None:
-            continue
-        price = float(live_ltp)
-        if min_premium <= price <= max_premium:
-            eligible.append({
-                "token": tok,
-                "symbol": sym,
-                "ltp": price,
-                "expiry": exp,
-                "strike": strike_val,
-            })
+    scan_deadline = time.monotonic() + 8.0
+    scanned = 0
+    with data_fetcher._fast_option_scan():
+        for _, strike_val, entry in scan_list:
+            if time.monotonic() >= scan_deadline:
+                logging.warning(
+                    f"[OPTION SELECT] 8.0s scan deadline reached for {index_upper} {opt_upper} "
+                    f"after {scanned}/{len(scan_list)} strikes."
+                )
+                break
+            tok = str(entry.get("token") or "")
+            sym = str(entry.get("symbol") or "")
+            exp = entry.get("expiry")
+            if not tok or not sym:
+                continue
+            scanned += 1
+            live_ltp = data_fetcher._fetch_option_ltp_raw(user_id, tok, sym)
+            if live_ltp is None:
+                continue
+            price = float(live_ltp)
+            if min_premium <= price <= max_premium:
+                eligible.append({
+                    "token": tok,
+                    "symbol": sym,
+                    "ltp": price,
+                    "expiry": exp,
+                    "strike": strike_val,
+                })
 
     if not eligible:
         logging.warning(
