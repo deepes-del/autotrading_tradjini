@@ -923,6 +923,10 @@ def admin_dashboard(admin_token: str, strategy: str | None = None):
                 u["active_index"] = cfg.get("index")
 
             effective_strategy = u.get("active_strategy") or configured_strategy or ""
+            if effective_strategy.lower() == "strategy_three":
+                effective_strategy = ""
+                u["active_strategy"] = ""
+                u["configured_strategy"] = ""
             u["strategy"] = effective_strategy
 
             # Attach all open positions for this client
@@ -1197,6 +1201,36 @@ def admin_exit_all_trades(req: AdminExitAllReq):
         "failed_details": failed_details,
         "results": results,
     }
+
+
+@app.post("/admin/clear-all-trades")
+def admin_clear_all_trades(req: AdminExitAllReq):
+    """
+    Remove all existing broker_trades and strategy_trades so open trades
+    and P&L start fresh from now. Does not stop or restart any client bot.
+    """
+    from supabase_client import supabase_retry
+    from main import running_bots, bot_lock
+
+    admin_id = validate_app_session(req.admin_token)
+    if not admin_id or not admin_id.startswith("admin:"):
+        return {"error": "Unauthorized"}
+
+    try:
+        supabase_retry(lambda: supabase.table("broker_trades").delete().neq("user_id", "__none__").execute())
+    except Exception as exc:
+        return {"error": f"Failed clearing broker_trades: {exc}"}
+
+    try:
+        supabase_retry(lambda: supabase.table("strategy_trades").delete().neq("user_id", "__none__").execute())
+    except Exception:
+        pass
+
+    with bot_lock:
+        for b in running_bots.values():
+            b["active_trade"] = None
+
+    return {"ok": True, "status": "All existing open/closed trades and P&L cleared."}
 
 
 # ── Admin: Disapprove / Block user ────────────────────────────
