@@ -115,6 +115,16 @@ class AdminActionReq(BaseModel):
     admin_token: str
     user_id: str
 
+
+class AdminExitReq(BaseModel):
+    admin_token: str
+    user_id: str
+    trade_id: str | int | None = None
+
+
+class AdminExitAllReq(BaseModel):
+    admin_token: str
+
 @app.post("/register")
 def register(req: RegisterRequest):
     return register_user(
@@ -819,7 +829,7 @@ def admin_login(req: AdminLoginReq):
     return {"error": "Invalid admin credentials"}
 
 @app.get("/admin/dashboard")
-def admin_dashboard(admin_token: str):
+def admin_dashboard(admin_token: str, strategy: str | None = None):
     from supabase_client import supabase_retry
     admin_id = validate_app_session(admin_token)
     if not admin_id or not admin_id.startswith("admin:"):
@@ -842,10 +852,48 @@ def admin_dashboard(admin_token: str):
         )
         sessions_map = {s["user_id"]: s for s in sessions_res.data} if sessions_res and sessions_res.data else {}
 
-        # 4. Fetch active bot info from main memory
-        from main import running_bots
+        # 4. Fetch stored bot_configs per user (latest updated_at wins)
+        bot_cfg_map = {}
+        try:
+            bc_res = supabase_retry(lambda: supabase.table("bot_configs").select("*").execute())
+            for bc in (bc_res.data or []) if bc_res else []:
+                uid = bc.get("user_id")
+                if not uid:
+                    continue
+                prev = bot_cfg_map.get(uid)
+                if not prev or str(bc.get("updated_at") or "") >= str(prev.get("updated_at") or ""):
+                    bot_cfg_map[uid] = bc
+        except Exception:
+            pass
 
-        # 5. Combine
+        # 5. Fetch OPEN trades across all users for admin overview & individual EXIT
+        open_trades_map = {}
+        try:
+            ot_res = supabase_retry(
+                lambda: supabase.table("broker_trades").select("*").eq("status", "OPEN").execute()
+            )
+            import broker_sync
+            for raw_t in (ot_res.data or []) if ot_res else []:
+                uid = raw_t.get("user_id")
+                rem_q = broker_sync._safe_int(
+                    raw_t.get("remaining_bot_qty") if raw_t.get("remaining_bot_qty") is not None else raw_t.get("remaining_qty"),
+                    broker_sync._safe_int(raw_t.get("entry_filled_qty") or raw_t.get("executed_entry_qty") or raw_t.get("qty"), 0),
+                )
+                if not uid or rem_q <= 0:
+                    continue
+                open_trades_map.setdefault(uid, []).append((raw_t, rem_q))
+        except Exception:
+            pass
+
+        # 6. Fetch active bot info & live index LTP
+        from main import running_bots
+        import data_fetcher
+
+        strat_filter = str(strategy or "").strip().lower()
+        if strat_filter in ("", "all"):
+            strat_filter = ""
+
+        # 7. Combine
         results = []
         for u in (users_res.data if users_res and users_res.data else []):
             u_id = u["user_id"]
@@ -857,8 +905,14 @@ def admin_dashboard(admin_token: str):
             u["session_active"] = session_info.get("is_active", False)
             u["token_created_at"] = session_info.get("token_created_at")
 
-            # Add active bot info
             u["trading_mode"] = get_user_trading_mode(u_id)
+            stored_cfg = bot_cfg_map.get(u_id, {})
+            configured_strategy = stored_cfg.get("strategy_name")
+            u["configured_strategy"] = configured_strategy
+            u["configured_index"] = stored_cfg.get("index_name")
+            u["configured_mode"] = stored_cfg.get("mode")
+            u["configured_trading_mode"] = stored_cfg.get("trading_mode")
+
             if u_id in running_bots:
                 cfg = running_bots[u_id].get("config", {})
                 u["active_strategy"] = cfg.get("strategy")
@@ -867,6 +921,45 @@ def admin_dashboard(admin_token: str):
                 u["active_sl"] = cfg.get("sl")
                 u["active_target"] = cfg.get("target")
                 u["active_index"] = cfg.get("index")
+
+            effective_strategy = u.get("active_strategy") or configured_strategy or ""
+            u["strategy"] = effective_strategy
+
+            # Attach all open positions for this client
+            user_open = open_trades_map.get(u_id, [])
+            open_trades_list = []
+            for raw_t, rem_q in user_open:
+                idx_name = str(raw_t.get("index_name") or u.get("active_index") or u.get("configured_index") or "NIFTY").upper()
+                cur_idx_ltp = data_fetcher.MARKET_LTP_CACHE.get(idx_name)
+                open_trades_list.append({
+                    "trade_id": raw_t.get("id"),
+                    "bot_trade_uuid": raw_t.get("bot_trade_uuid") or raw_t.get("id"),
+                    "symbol": raw_t.get("symbol"),
+                    "index_name": idx_name,
+                    "trading_mode": raw_t.get("trading_mode") or u.get("active_trading_mode") or u["trading_mode"],
+                    "entry_side": raw_t.get("entry_order_side") or raw_t.get("side") or "BUY",
+                    "entry_price": raw_t.get("executed_price"),
+                    "index_entry_price": raw_t.get("index_entry_price"),
+                    "index_sl": raw_t.get("index_sl"),
+                    "index_target": raw_t.get("index_target"),
+                    "current_index_ltp": cur_idx_ltp,
+                    "remaining_qty": rem_q,
+                    "status": raw_t.get("status") or "OPEN",
+                    "entry_order_id": raw_t.get("entry_order_id") or raw_t.get("broker_order_id"),
+                })
+            if open_trades_list:
+                u["has_open_position"] = True
+                u["open_positions_count"] = len(open_trades_list)
+                u["open_trades"] = open_trades_list
+                u["open_trade"] = open_trades_list[0]
+            else:
+                u["has_open_position"] = False
+                u["open_positions_count"] = 0
+                u["open_trades"] = []
+                u["open_trade"] = None
+
+            if strat_filter and effective_strategy.lower() != strat_filter:
+                continue
 
             results.append(u)
 
@@ -1003,6 +1096,107 @@ def admin_stop_bot(req: AdminActionReq):
     if stopped:
         return {"status": f"Bot stopped and session disconnected for {req.user_id}"}
     return {"info": f"No running bot found for {req.user_id}, session disconnected if existed"}
+
+
+@app.post("/admin/exit-trade")
+def admin_exit_trade(req: AdminExitReq):
+    """
+    Individual client position exit initiated by Admin.
+    - Always permitted regardless of daily 5-trade limit.
+    - Uses client's existing broker connection & strict order-ID ownership.
+    - Does NOT stop or restart the client's bot.
+    """
+    admin_id = validate_app_session(req.admin_token)
+    if not admin_id or not admin_id.startswith("admin:"):
+        return {"error": "Unauthorized"}
+    from main import admin_exit_user_trade
+    res = admin_exit_user_trade(req.user_id, trade_id=req.trade_id)
+    return res
+
+
+@app.post("/admin/exit-all-trades")
+def admin_exit_all_trades(req: AdminExitAllReq):
+    """
+    Bulk EXIT ALL TRADES initiated by Admin across ALL clients with open positions
+    (independent of any strategy filter in the UI).
+    - Continues processing remaining clients if one client's exit fails.
+    - Never automatically stops or restarts any client bot.
+    """
+    from supabase_client import supabase_retry
+    import broker_sync
+    from main import admin_exit_user_trade
+
+    admin_id = validate_app_session(req.admin_token)
+    if not admin_id or not admin_id.startswith("admin:"):
+        return {"error": "Unauthorized"}
+
+    try:
+        open_res = supabase_retry(
+            lambda: supabase.table("broker_trades").select("*").eq("status", "OPEN").execute()
+        )
+        open_rows = (open_res.data or []) if open_res else []
+        users_res = supabase_retry(
+            lambda: supabase.table("users").select("user_id, name").execute()
+        )
+        user_names = {
+            u["user_id"]: u.get("name") or u["user_id"]
+            for u in ((users_res.data or []) if users_res else [])
+        }
+    except Exception as exc:
+        return {"error": f"Failed fetching open trades: {exc}"}
+
+    eligible = []
+    for r in open_rows:
+        rem_q = broker_sync._safe_int(
+            r.get("remaining_bot_qty") if r.get("remaining_bot_qty") is not None else r.get("remaining_qty"),
+            broker_sync._safe_int(r.get("entry_filled_qty") or r.get("executed_entry_qty") or r.get("qty"), 0),
+        )
+        if rem_q > 0 and r.get("user_id"):
+            eligible.append(r)
+
+    clients_with_open = set(r["user_id"] for r in eligible)
+    closed_count = 0
+    already_closed_count = 0
+    failed_count = 0
+    failed_details = []
+    results = []
+
+    for r in eligible:
+        uid = r["user_id"]
+        uname = user_names.get(uid, uid)
+        sym = r.get("symbol") or ""
+        try:
+            res = admin_exit_user_trade(uid, trade_id=r.get("id"))
+        except Exception as exc:
+            res = {"ok": False, "user_id": uid, "symbol": sym, "error": str(exc)}
+
+        res["name"] = uname
+        results.append(res)
+        if res.get("ok"):
+            if res.get("already_closed"):
+                already_closed_count += 1
+            else:
+                closed_count += 1
+        else:
+            failed_count += 1
+            failed_details.append({
+                "user_id": uid,
+                "name": uname,
+                "symbol": sym,
+                "error": res.get("error") or "Exit failed",
+            })
+
+    return {
+        "ok": failed_count == 0,
+        "total_clients_with_open_positions": len(clients_with_open),
+        "total_open_trades": len(eligible),
+        "closed_count": closed_count,
+        "already_closed_count": already_closed_count,
+        "pending_count": failed_count,
+        "failed_count": failed_count,
+        "failed_details": failed_details,
+        "results": results,
+    }
 
 
 # ── Admin: Disapprove / Block user ────────────────────────────

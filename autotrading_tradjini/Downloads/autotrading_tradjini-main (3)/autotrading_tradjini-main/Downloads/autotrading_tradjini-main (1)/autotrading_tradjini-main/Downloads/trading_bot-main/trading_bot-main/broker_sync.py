@@ -707,26 +707,10 @@ def _reconcile_single_trade(
         )
         return {"id": trade_db_id, "status": "CLOSED", "exit_reason": exit_reason, "remaining_qty": 0}
 
-    # 5. Ambiguous Ownership Check: if broker_open_qty < remaining_bot_qty without verified bot exit,
-    #    allow VERIFIED only when baseline_net_qty accounts for the exact netQty; otherwise AMBIGUOUS.
-    baseline_net_qty = trade.get("baseline_net_qty")
-    bot_signed_delta = remaining_qty if entry_side == "BUY" else -remaining_qty
-    baseline_verified = (
-        baseline_net_qty is not None
-        and net_qty == (_safe_int(baseline_net_qty, 0) + bot_signed_delta)
-    )
-    is_ambiguous = (broker_open_qty < remaining_qty) and (not baseline_verified)
-    reconcile_status = "AMBIGUOUS" if is_ambiguous else "VERIFIED"
-    if is_ambiguous:
-        logging.warning(
-            f"[BROKER SYNC AMBIGUOUS] user={user_id} sym={symbol} bot_uuid={bot_trade_uuid} "
-            f"entry_order={entry_order_id}: broker_open_qty={broker_open_qty} < remaining_bot_qty={remaining_qty} "
-            f"without verified bot exit execution. Keeping OPEN and monitoring."
-        )
-
-    # 6. Partial Bot Exit or Open Position Update
+    # 5. Open / Partial Bot Exit Update (no AMBIGUOUS blocking state)
+    reconcile_status = "VERIFIED"
     partial_changed = executed_exit_qty > prev_exit_qty
-    pnl_ver_status = "UNVERIFIED" if is_ambiguous else ("VERIFIED" if avg_entry_price > 0 and executed_entry_qty > 0 else "UNVERIFIED")
+    pnl_ver_status = "VERIFIED" if avg_entry_price > 0 and executed_entry_qty > 0 else "UNVERIFIED"
     entry_exec_iso_open = (
         first_entry_ts.isoformat()
         if first_entry_ts is not None
@@ -963,8 +947,16 @@ def build_active_trade_from_db_row(user_id: str, trade: dict) -> dict:
     """Construct the in-memory `active_trade` dict from a reconciled Supabase `broker_trades` row."""
     symbol = trade["symbol"]
     sym_id = _resolve_sym_id(symbol, trade.get("sym_id"))
-    entry_side = (trade.get("entry_side") or trade.get("side") or "BUY").upper()
-    trading_mode = (trade.get("trading_mode") or ("SELLER" if entry_side == "SELL" else "BUYER")).upper()
+    trading_mode = session_manager.normalize_trading_mode(
+        trade.get("trading_mode")
+        or ("SELLER" if str(trade.get("entry_order_side") or trade.get("entry_side") or trade.get("side") or "").upper() == "SELL" else "BUYER")
+    )
+    entry_side = (
+        trade.get("entry_order_side")
+        or trade.get("entry_side")
+        or trade.get("side")
+        or ("SELL" if trading_mode == "SELLER" else "BUY")
+    ).upper()
     exit_side = "BUY" if entry_side == "SELL" else "SELL"
     remaining_qty = _safe_int(trade.get("remaining_qty"), _safe_int(trade.get("qty"), 0))
     sl_order_id = trade.get("sl_order_id") or "NONE"
@@ -1082,8 +1074,8 @@ def normalize_trade_for_display(
     entry_price = float(_safe_float(t.get("executed_price"), 0.0) or 0.0)
     exit_price = _safe_float(t.get("exit_price"), None)
 
-    recon_status = str(t.get("reconciliation_status") or ("CLOSED" if status_up == "CLOSED" else "VERIFIED")).upper()
-    is_ambiguous = (recon_status == "AMBIGUOUS")
+    raw_recon = str(t.get("reconciliation_status") or ("CLOSED" if status_up == "CLOSED" else "VERIFIED")).upper()
+    recon_status = "CLOSED" if status_up == "CLOSED" else ("VERIFIED" if raw_recon == "AMBIGUOUS" else raw_recon)
 
     exit_recs = list(t.get("exit_order_records") or [])
     if exit_recs and entry_price > 0:
@@ -1112,18 +1104,16 @@ def normalize_trade_for_display(
     else:
         realized_pnl = 0.0
 
-    if status_up == "OPEN" and rem_qty > 0 and current_ltp is not None and entry_price > 0 and not is_ambiguous:
+    if status_up == "OPEN" and rem_qty > 0 and current_ltp is not None and entry_price > 0:
         unrealized_pnl = round(((entry_price - float(current_ltp)) if is_seller else (float(current_ltp) - entry_price)) * rem_qty, 2)
-    elif status_up == "OPEN" and not is_ambiguous:
+    elif status_up == "OPEN":
         unrealized_pnl = float(_safe_float(t.get("unrealized_pnl"), 0.0) or 0.0)
     else:
         unrealized_pnl = 0.0
 
     total_gross_pnl = round(realized_pnl + unrealized_pnl, 2)
 
-    if is_ambiguous:
-        pnl_ver = "UNVERIFIED"
-    elif status_up == "CLOSED":
+    if status_up == "CLOSED":
         pnl_ver = "VERIFIED" if (exit_reason_up == "ENTRY_REJECTED" or (exit_price is not None and entry_price > 0)) else "UNVERIFIED"
     else:
         pnl_ver = "VERIFIED" if (entry_price > 0 and entry_qty > 0) else "UNVERIFIED"
@@ -1150,7 +1140,7 @@ def normalize_trade_for_display(
         entry_dt = _parse_ts(raw_entry_ts)
         entry_time_source = "ORDER_FALLBACK" if entry_dt is not None else "NONE"
 
-    if status_up == "CLOSED" and not is_ambiguous:
+    if status_up == "CLOSED":
         exit_rec_ts = [
             _parse_ts(r.get("timestamp"))
             for r in exit_recs
