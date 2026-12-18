@@ -39,8 +39,11 @@ MARKET_DATA_HEALTH = {
         "last_error": None,
     },
     "engine_heartbeat": 0.0,
+    "index_ltp_engine_heartbeat": 0.0,
     "option_engine_heartbeat": 0.0,
 }
+
+INDEX_LTP_POLL_INTERVAL = 2.0
 
 BASE_URL = "https://api.tradejini.com/v2"
 
@@ -78,6 +81,11 @@ MARKET_DATA_CACHE = {
 MARKET_LTP_CACHE = {
     "NIFTY": None,
     "BANKNIFTY": None
+}
+
+MARKET_BAR_CACHE = {
+    "NIFTY": None,
+    "BANKNIFTY": None,
 }
 
 SHARED_SETUPS = {
@@ -292,6 +300,8 @@ def get_market_data_health() -> dict:
         snapshot = {
             "engine_heartbeat_age": round(now_ts - MARKET_DATA_HEALTH["engine_heartbeat"], 2)
             if MARKET_DATA_HEALTH["engine_heartbeat"] else None,
+            "index_ltp_engine_heartbeat_age": round(now_ts - MARKET_DATA_HEALTH["index_ltp_engine_heartbeat"], 2)
+            if MARKET_DATA_HEALTH["index_ltp_engine_heartbeat"] else None,
             "option_engine_heartbeat_age": round(now_ts - MARKET_DATA_HEALTH["option_engine_heartbeat"], 2)
             if MARKET_DATA_HEALTH["option_engine_heartbeat"] else None,
             "updated_at": MARKET_DATA_CACHE["updated_at"].isoformat() if MARKET_DATA_CACHE.get("updated_at") else None,
@@ -318,9 +328,12 @@ def start_market_data_engine():
     with _engine_lock:
         if not _engine_started:
             import session_manager
-            # Start Market data loop
+            # Start Market data loop (5m candles + EMA)
             t1 = threading.Thread(target=_market_data_engine_loop, daemon=True, name="market-data-engine")
             t1.start()
+            # Start Dedicated 2-second Index LTP & Intrabar High/Low loop (independent of yfinance)
+            t_idx = threading.Thread(target=_index_ltp_engine_loop, daemon=True, name="index-ltp-engine")
+            t_idx.start()
             # Start Option LTP polling loop
             t2 = threading.Thread(target=_option_ltp_engine_loop, daemon=True, name="option-ltp-engine")
             t2.start()
@@ -504,7 +517,21 @@ def _fetch_index_ltp_broker(index_name: str) -> float | None:
                 res = response.json()
                 bars = res.get("d", {}).get("bars", [])
                 if bars:
-                    return float(bars[-1][4])
+                    last_bar = bars[-1]
+                    raw_ts = float(last_bar[0]) if len(last_bar) > 0 and last_bar[0] is not None else float(now_ts)
+                    bar_ts = raw_ts / 1000.0 if raw_ts > 1e11 else raw_ts
+                    close_px = float(last_bar[4])
+                    high_px = float(last_bar[2]) if len(last_bar) > 2 and last_bar[2] is not None else close_px
+                    low_px = float(last_bar[3]) if len(last_bar) > 3 and last_bar[3] is not None else close_px
+                    with market_cache_lock:
+                        MARKET_BAR_CACHE[idx] = {
+                            "close": close_px,
+                            "high": high_px,
+                            "low": low_px,
+                            "bar_ts": bar_ts,
+                            "updated_at": time.time(),
+                        }
+                    return close_px
             elif _is_auth_error(response):
                 logging.warning(f"[SESSION EXPIRED] User: {user_id} in index broker LTP fetch")
                 from session_manager import attempt_broker_auto_login
@@ -516,7 +543,21 @@ def _fetch_index_ltp_broker(index_name: str) -> float | None:
                         res = response.json()
                         bars = res.get("d", {}).get("bars", [])
                         if bars:
-                            return float(bars[-1][4])
+                            last_bar = bars[-1]
+                            raw_ts = float(last_bar[0]) if len(last_bar) > 0 and last_bar[0] is not None else float(now_ts)
+                            bar_ts = raw_ts / 1000.0 if raw_ts > 1e11 else raw_ts
+                            close_px = float(last_bar[4])
+                            high_px = float(last_bar[2]) if len(last_bar) > 2 and last_bar[2] is not None else close_px
+                            low_px = float(last_bar[3]) if len(last_bar) > 3 and last_bar[3] is not None else close_px
+                            with market_cache_lock:
+                                MARKET_BAR_CACHE[idx] = {
+                                    "close": close_px,
+                                    "high": high_px,
+                                    "low": low_px,
+                                    "bar_ts": bar_ts,
+                                    "updated_at": time.time(),
+                                }
+                            return close_px
                 _handle_401(user_id, url)
                 break
             else:
@@ -528,6 +569,63 @@ def _fetch_index_ltp_broker(index_name: str) -> float | None:
             time.sleep(0.3)
 
     return None
+
+
+def _poll_active_index_ltp_once() -> None:
+    """
+    Poll Tradejini index LTP & 1m bar high/low once for indices with active bots/trades.
+    Completely independent of yfinance 5m candle downloads.
+    """
+    now_epoch = time.time()
+    MARKET_DATA_HEALTH["index_ltp_engine_heartbeat"] = now_epoch
+    active_indices: set[str] = set()
+    try:
+        import main
+        with main.bot_lock:
+            for _uid, bot_info in list(main.running_bots.items()):
+                cfg = bot_info.get("config", {})
+                idx = cfg.get("index")
+                if idx:
+                    active_indices.add(str(idx).upper())
+                at = bot_info.get("active_trade")
+                if at and at.get("index_name"):
+                    active_indices.add(str(at["index_name"]).upper())
+    except Exception as exc:
+        logging.error(f"[INDEX LTP ENGINE] Error reading active bots: {exc}")
+
+    for index_name in sorted(active_indices):
+        if index_name not in ("NIFTY", "BANKNIFTY"):
+            continue
+        live_ltp = _fetch_index_ltp_broker(index_name)
+        poll_ts = time.time()
+        with market_cache_lock:
+            if live_ltp is not None:
+                MARKET_LTP_CACHE[index_name] = float(live_ltp)
+                MARKET_DATA_HEALTH[index_name]["last_ltp_ts"] = poll_ts
+                MARKET_DATA_HEALTH[index_name]["last_success_ts"] = poll_ts
+                MARKET_DATA_HEALTH[index_name]["consecutive_failures"] = 0
+                MARKET_DATA_HEALTH[index_name]["last_error"] = None
+            else:
+                MARKET_DATA_HEALTH[index_name]["consecutive_failures"] += 1
+                MARKET_DATA_HEALTH[index_name]["last_error"] = "Tradejini index LTP unavailable"
+                fails = MARKET_DATA_HEALTH[index_name]["consecutive_failures"]
+                if fails == 3 or (fails > 3 and fails % 15 == 0):
+                    logging.warning(
+                        f"[INDEX LTP STALE] {index_name} broker LTP failed {fails} consecutive times."
+                    )
+
+
+def _index_ltp_engine_loop() -> None:
+    logging.info(f"[INDEX LTP ENGINE] Dedicated {INDEX_LTP_POLL_INTERVAL:.0f}s Index LTP loop started.")
+    while True:
+        cycle_start = time.monotonic()
+        try:
+            _poll_active_index_ltp_once()
+        except Exception as err:
+            logging.exception(f"[INDEX LTP ENGINE ERROR] {err}")
+        elapsed = time.monotonic() - cycle_start
+        sleep_for = max(0.2, INDEX_LTP_POLL_INTERVAL - elapsed)
+        time.sleep(sleep_for)
 
 
 def _fetch_index_ltp_with_fallback(index_name: str, ticker: str) -> float | None:

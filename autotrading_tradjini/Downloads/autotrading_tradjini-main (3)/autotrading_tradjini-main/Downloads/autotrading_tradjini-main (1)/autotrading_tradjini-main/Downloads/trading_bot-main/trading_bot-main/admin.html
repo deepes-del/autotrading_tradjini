@@ -419,6 +419,14 @@ async function loadStrategyTrades(uid) {
   } catch { body.innerHTML = '<div class="empty-state"><span>🔴</span>Failed to load strategy signals</div>'; }
 }
 
+function escHtml(v) {
+  return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function toggleExecDetails(idx) {
+  const el = document.getElementById('exec-detail-' + idx);
+  if (el) el.style.display = (el.style.display === 'none' || !el.style.display) ? 'table-row' : 'none';
+}
+
 // ── Broker Trades tab ────────────────────────────────────────
 async function loadBrokerTrades(uid) {
   const body = document.getElementById('broker-body');
@@ -426,69 +434,88 @@ async function loadBrokerTrades(uid) {
   try {
     const res  = await fetch(`/admin/broker-trades?admin_token=${adminToken}&user_id=${uid}&limit=200`);
     const data = await res.json();
-    if (data.error) { body.innerHTML = `<div class="empty-state"><span>⚠️</span>${data.error}</div>`; return; }
+    if (data.error) { body.innerHTML = `<div class="empty-state"><span>⚠️</span>${escHtml(data.error)}</div>`; return; }
     if (!data.trades || !data.trades.length) {
       body.innerHTML = '<div class="empty-state"><span>📭</span>No real broker trades executed yet</div>'; return;
     }
-    const rows = data.trades.map(t => {
-      const entrySide = (t.entry_side || t.side || 'BUY').toUpperCase();
+    const rows = data.trades.map((t, idx) => {
+      const entrySide = (t.entry_order_side || t.entry_side || t.side || 'BUY').toUpperCase();
+      const exitSide  = (t.exit_order_side || t.exit_side || (entrySide === 'SELL' ? 'BUY' : 'SELL')).toUpperCase();
       const tMode = (t.trading_mode || (entrySide === 'SELL' ? 'SELLER' : 'BUYER')).toUpperCase();
       const isSeller = (tMode === 'SELLER') || (entrySide === 'SELL');
-      const entryQty = t.executed_entry_qty ?? t.qty ?? 0;
+      const reqQty   = t.entry_requested_qty ?? t.qty ?? 0;
+      const entryQty = t.entry_filled_qty ?? t.executed_entry_qty ?? t.qty ?? 0;
       const statusUp = String(t.status || 'OPEN').toUpperCase();
       const reasonUp = String(t.exit_reason || '').toUpperCase();
-      const rawExitQty = t.executed_exit_qty;
-      let exitQty = 0;
-      if (rawExitQty !== undefined && rawExitQty !== null && (Number(rawExitQty) > 0 || statusUp === 'OPEN' || reasonUp === 'ENTRY_REJECTED')) {
-        exitQty = Number(rawExitQty);
-      } else if (statusUp === 'CLOSED' && (t.exit_price !== null && t.exit_price !== undefined || t.closed_at)) {
-        exitQty = entryQty;
-      }
-      const remQty = t.remaining_qty ?? (statusUp === 'CLOSED' ? 0 : Math.max(0, entryQty - exitQty));
+      const exitQty  = t.exit_filled_qty ?? t.executed_exit_qty ?? 0;
+      const remQty   = t.remaining_bot_qty ?? t.remaining_qty ?? 0;
 
-      let pnlVal = null;
-      if (t.realized_pnl !== undefined && t.realized_pnl !== null && (Number(t.realized_pnl) !== 0 || t.status === 'CLOSED' || exitQty > 0)) {
-        pnlVal = Number(t.realized_pnl);
-      } else if (t.exit_price !== null && t.exit_price !== undefined) {
-        const diff = isSeller ? (Number(t.executed_price) - Number(t.exit_price)) : (Number(t.exit_price) - Number(t.executed_price));
-        pnlVal = diff * (exitQty || entryQty);
-      }
-      if (t.status === 'OPEN' && pnlVal === null && t.unrealized_pnl !== undefined && t.unrealized_pnl !== null) {
-        pnlVal = Number(t.unrealized_pnl);
-      }
+      const rPnl = Number(t.realized_pnl || 0);
+      const uPnl = Number(t.unrealized_pnl || 0);
+      const gPnl = t.total_gross_pnl != null ? Number(t.total_gross_pnl) : (rPnl + uPnl);
+      const pnlVer = String(t.pnl_verification_status || 'UNVERIFIED').toUpperCase();
+      const verColor = pnlVer === 'VERIFIED' ? '#10b981' : '#f59e0b';
+      const pnlCls  = (pnlVer === 'UNVERIFIED' && reasonUp !== 'ENTRY_REJECTED') ? '' : (gPnl >= 0 ? 'pnl-positive' : 'pnl-negative');
+      const pnlStr  = pnlVer === 'UNVERIFIED' ? 'UNVERIFIED' : `${gPnl >= 0 ? '+' : ''}₹${gPnl.toFixed(2)}`;
+      const chargesStr = t.brokerage_charges != null ? `₹${Number(t.brokerage_charges).toFixed(2)}` : 'N/A (not provided by OMS)';
+      const netStr     = t.net_pnl != null ? `₹${Number(t.net_pnl).toFixed(2)}` : 'N/A (charges unverified)';
+      const entryDateStr = t.entry_date_ist || '--';
+      const entryTimeStr = t.entry_time_ist || '--';
+      const exitDateStr  = t.exit_date_ist || '--';
+      const exitTimeStr  = t.exit_time_ist || '--';
+      const entryTimeSrc = t.entry_time_source && t.entry_time_source !== 'BROKER_FILL' ? ` (${t.entry_time_source})` : '';
+      const exitTimeSrc  = t.exit_time_source && t.exit_time_source !== 'BROKER_FILL' && t.exit_time_source !== 'NONE' ? ` (${t.exit_time_source})` : '';
+      const reconSt = String(t.reconciliation_status || (statusUp === 'CLOSED' ? 'CLOSED' : 'VERIFIED')).toUpperCase();
+      const reconColor = reconSt === 'AMBIGUOUS' ? '#ef4444' : (reconSt === 'VERIFIED' ? '#10b981' : '#94a3b8');
+      const monSt   = String(t.monitoring_status || (statusUp === 'CLOSED' ? 'CLOSED' : 'IDLE')).toUpperCase();
+      const botUuid = t.bot_trade_uuid || t.id || '—';
+      const entryOid = t.entry_order_id || t.broker_order_id || '—';
+      const exitOids = Array.isArray(t.exit_order_ids) && t.exit_order_ids.length ? t.exit_order_ids.join(', ') : (t.exit_order_id || '—');
+      const entryRecs = Array.isArray(t.entry_order_records) ? t.entry_order_records : [];
+      const exitRecs = Array.isArray(t.exit_order_records) ? t.exit_order_records : [];
+      const idxStr = t.index_entry_price != null ? `${Number(t.index_entry_price).toFixed(2)} / ${t.index_sl != null ? Number(t.index_sl).toFixed(2) : '—'} / ${t.index_target != null ? Number(t.index_target).toFixed(2) : '—'}` : '—';
+      const ltpAge = t.last_index_ltp_update != null ? `${t.last_index_ltp_update}s ago` : '—';
+      const lastSync = t.last_reconciliation_timestamp ? new Date(t.last_reconciliation_timestamp).toLocaleString('en-IN', {timeZone:'Asia/Kolkata', hour12:false}) : '—';
+      const reasonStr = t.exit_reason ? `<br><small style="color:#64748b">${escHtml(t.exit_reason)}</small>` : '';
 
-      const pnl     = pnlVal !== null ? pnlVal.toFixed(2) : '—';
-      const pnlCls  = pnl === '—' ? '' : (pnlVal >= 0 ? 'pnl-positive' : 'pnl-negative');
-      const pnlStr  = pnl === '—' ? '—' : `${pnlVal >= 0 ? '+' : ''}₹${pnl}`;
-      const ts      = new Date(t.created_at).toLocaleString('en-IN', {timeZone:'Asia/Kolkata', hour12:false});
-      const qtyStr  = t.status === 'OPEN' && exitQty > 0 ? `${remQty}/${entryQty} (ex ${exitQty})` : `${entryQty}`;
-      const reasonStr = t.exit_reason ? `<br><small style="color:#64748b">${t.exit_reason}</small>` : '';
+      const entryHistoryHtml = entryRecs.length
+        ? entryRecs.map(r => `<div style="font-size:.76rem;margin-top:4px;color:#a7f3d0">Entry Order <code>${escHtml(r.order_id)}</code> · Trade <code>${escHtml(r.trade_id || '—')}</code> · ${escHtml(r.side || entrySide)} · Filled: ${escHtml(r.filled_qty)} · Price: ₹${escHtml(r.price ?? '—')} · ${r.timestamp ? escHtml(new Date(r.timestamp).toLocaleString('en-IN', {timeZone:'Asia/Kolkata', hour12:false})) : '—'}</div>`).join('')
+        : `<div style="font-size:.76rem;color:#94a3b8">Entry Order <code>${escHtml(entryOid)}</code> · Filled: ${entryQty} · Avg: ₹${escHtml(t.executed_price)}</div>`;
+
+      const exitHistoryHtml = exitRecs.length
+        ? exitRecs.map(r => `<div style="font-size:.76rem;margin-top:4px;color:#cbd5e1">Exit Order <code>${escHtml(r.order_id)}</code> · ${escHtml(r.side || exitSide)} · Filled: ${escHtml(r.filled_qty)} · Avg: ₹${escHtml(r.avg_price ?? '—')} · ${escHtml(r.reason || '')} · ${r.timestamp ? escHtml(new Date(r.timestamp).toLocaleString('en-IN', {timeZone:'Asia/Kolkata', hour12:false})) : '—'}</div>`).join('')
+        : '<div style="font-size:.76rem;color:#64748b">No confirmed bot exit fills yet</div>';
 
       return `<tr>
-        <td style="font-size:.78rem;color:#94a3b8">${ts}</td>
-        <td style="font-weight:600">${t.symbol}<br><small style="color:${isSeller ? '#fbbf24' : '#10b981'}">${tMode} (${entrySide})</small></td>
-        <td>${qtyStr}</td>
-        <td>₹${t.executed_price}</td>
-        <td>${t.sl ? '₹'+t.sl : '—'}</td>
-        <td>${t.target ? '₹'+t.target : '—'}</td>
-        <td>${t.exit_price ? '₹'+t.exit_price : '—'}</td>
-        <td class="${pnlCls}">${pnlStr}</td>
-        <td><span class="badge badge-${t.status.toLowerCase()}">${t.status}</span>${reasonStr}</td>
-      </tr>`;
+        <td style="font-size:.76rem;color:#94a3b8"><strong>In:</strong> ${escHtml(entryDateStr)} ${escHtml(entryTimeStr)}<small style="color:#64748b">${escHtml(entryTimeSrc)}</small><br><strong>Out:</strong> ${escHtml(exitDateStr)} ${escHtml(exitTimeStr)}<small style="color:#64748b">${escHtml(exitTimeSrc)}</small></td>
+        <td style="font-weight:600">${escHtml(t.symbol)}<br><small style="color:${isSeller ? '#fbbf24' : '#10b981'}">${escHtml(tMode)} (${escHtml(entrySide)}/${escHtml(exitSide)})</small><br><small style="color:#64748b">UUID: ${escHtml(String(botUuid).slice(0, 12))}</small></td>
+        <td style="font-size:.76rem">Req: ${reqQty} · Fill: ${entryQty}<br>Exit: ${exitQty} · <strong>Rem: ${remQty}</strong></td>
+        <td>₹${escHtml(t.executed_price)}<br><small style="color:#94a3b8">Exit: ${t.exit_price != null ? '₹' + escHtml(t.exit_price) : '—'}</small></td>
+        <td style="font-size:.76rem">${escHtml(idxStr)}<br><small style="color:#94a3b8">RR: ${escHtml(t.risk_reward_ratio || '1:2')}</small></td>
+        <td style="font-size:.74rem">In: <code>${escHtml(entryOid)}</code><br>Out: <code>${escHtml(exitOids)}</code></td>
+        <td class="${pnlCls}">${pnlStr}<br><small style="color:#94a3b8">R: ₹${rPnl.toFixed(2)} · U: ₹${uPnl.toFixed(2)}</small><br><small style="color:${verColor}">${escHtml(pnlVer)}</small></td>
+        <td><span class="badge badge-${statusUp.toLowerCase()}">${escHtml(statusUp)}</span> <span class="badge" style="border:1px solid ${reconColor};color:${reconColor}">${escHtml(reconSt)}</span><br><small style="color:#94a3b8">Mon: ${escHtml(monSt)} (${escHtml(ltpAge)})</small>${reasonStr}<br><button class="btn" style="padding:2px 6px;font-size:.7rem;margin-top:4px" onclick="toggleExecDetails(${idx})">Details (${entryRecs.length + exitRecs.length})</button></td>
+      </tr>
+      <tr id="exec-detail-${idx}" style="display:none;background:#0f172a"><td colspan="8" style="padding:10px 14px">
+        <div style="font-size:.78rem;color:#e2e8f0"><strong>Bot Trade UUID:</strong> <code>${escHtml(botUuid)}</code> · <strong>Entry Order ID:</strong> <code>${escHtml(entryOid)}</code> · <strong>All Exit Order IDs:</strong> <code>${escHtml(exitOids)}</code></div>
+        <div style="font-size:.76rem;color:#cbd5e1;margin-top:4px"><strong>Realized Gross P&amp;L:</strong> ₹${rPnl.toFixed(2)} · <strong>Unrealized Gross P&amp;L:</strong> ₹${uPnl.toFixed(2)} · <strong>Total Gross P&amp;L:</strong> ${escHtml(pnlStr)} · <strong>Charges:</strong> ${escHtml(chargesStr)} · <strong>Net P&amp;L:</strong> ${escHtml(netStr)}</div>
+        <div style="font-size:.76rem;color:#94a3b8;margin-top:4px"><strong>P&amp;L Verification:</strong> ${escHtml(pnlVer)} · <strong>Last Index LTP Update:</strong> ${escHtml(ltpAge)} · <strong>Last Broker Sync:</strong> ${escHtml(lastSync)}</div>
+        <div style="margin-top:6px"><strong>Entry Executions:</strong>${entryHistoryHtml}</div>
+        <div style="margin-top:6px"><strong>Exit Executions:</strong>${exitHistoryHtml}</div>
+      </td></tr>`;
     }).join('');
     body.innerHTML = `
       <div style="overflow-x:auto">
         <table>
           <thead><tr>
-            <th>Time</th>
-            <th>Option Symbol</th>
-            <th>Qty</th>
-            <th>Entry Premium</th>
-            <th>SL Premium</th>
-            <th>Target Premium</th>
-            <th>Current/Exit Premium</th>
-            <th>Premium P&amp;L</th>
-            <th>Trade Status</th>
+            <th>Entry / Exit Time</th>
+            <th>Contract &amp; UUID</th>
+            <th>Req / Fill / Rem</th>
+            <th>Entry / Exit ₹</th>
+            <th>Index Entry / SL / Tgt</th>
+            <th>Order IDs</th>
+            <th>P&amp;L</th>
+            <th>Status / Recon / Mon</th>
           </tr></thead>
           <tbody>${rows}</tbody>
         </table>

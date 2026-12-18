@@ -43,21 +43,31 @@ def _get_user_sync_lock(user_id: str) -> threading.Lock:
         return _user_sync_locks[user_id]
 
 
-def register_bot_exit_order(user_id: str, exit_order_id: str, reason: str) -> None:
+def register_bot_exit_order(
+    user_id: str,
+    exit_order_id: str,
+    reason: str,
+    bot_trade_uuid: str | None = None,
+) -> None:
     """Record a bot-initiated exit order ID so reconciliation labels exit_reason accurately."""
     if not user_id or not exit_order_id:
         return
     with _hints_lock:
         _PENDING_EXIT_HINTS[(str(user_id), str(exit_order_id))] = {
             "reason": str(reason),
+            "bot_trade_uuid": str(bot_trade_uuid) if bot_trade_uuid else None,
             "ts": time.time(),
         }
 
 
-def _get_bot_exit_reason(user_id: str, order_id: str) -> str | None:
+def _get_bot_exit_hint(user_id: str, order_id: str) -> dict | None:
     with _hints_lock:
-        info = _PENDING_EXIT_HINTS.get((str(user_id), str(order_id)))
-        return info["reason"] if info else None
+        return _PENDING_EXIT_HINTS.get((str(user_id), str(order_id)))
+
+
+def _get_bot_exit_reason(user_id: str, order_id: str) -> str | None:
+    info = _get_bot_exit_hint(user_id, order_id)
+    return info["reason"] if info else None
 
 
 def get_user_sync_status(user_id: str) -> dict:
@@ -188,7 +198,7 @@ def _safe_int(val: Any, default: int = 0) -> int:
 
 
 def _update_running_bot_active_trade(user_id: str, trade_row: dict, new_active: dict | None) -> None:
-    """Thread-safely synchronize main.running_bots[user_id]['active_trade']."""
+    """Thread-safely synchronize main.running_bots[user_id]['active_trade'] by exact trade/order ID."""
     try:
         import main
         with main.bot_lock:
@@ -197,9 +207,16 @@ def _update_running_bot_active_trade(user_id: str, trade_row: dict, new_active: 
                 return
             current = bot.get("active_trade")
             if new_active is None:
+                row_uuid = str(trade_row.get("bot_trade_uuid") or "")
+                cur_uuid = str(current.get("bot_trade_uuid") or "") if current else ""
+                row_id = str(trade_row.get("id") or "")
+                cur_id = str(current.get("db_trade_id") or "") if current else ""
+                row_ord = str(trade_row.get("entry_order_id") or trade_row.get("broker_order_id") or "")
+                cur_ord = str(current.get("buy_order_id") or "") if current else ""
                 if current is not None and (
-                    str(current.get("buy_order_id")) == str(trade_row.get("broker_order_id"))
-                    or _norm_sym(current.get("opt_sym")) == _norm_sym(trade_row.get("symbol"))
+                    (row_uuid and cur_uuid and row_uuid == cur_uuid)
+                    or (row_id and cur_id and row_id == cur_id)
+                    or (row_ord and cur_ord and row_ord == cur_ord)
                 ):
                     bot["active_trade"] = None
             else:
@@ -247,8 +264,16 @@ def _collect_prior_attributed_ids(user_id: str, symbol: str, current_trade_id: s
     return used_orders, used_trades
 
 
+def _is_bot_remark(row: dict) -> bool:
+    rem = str(row.get("remarks") or row.get("tag") or "").strip().upper()
+    return rem.startswith("BOT")
+
+
 def _find_open_sl_order_for_symbol(orders: list[dict], symbol: str, sym_id: str | None, exit_side: str) -> str | None:
+    """Only recover an open SL order if it carries a bot remark ('BOTSL...' / 'BOT...'); never touch manual orders."""
     for o in orders:
+        if not _is_bot_remark(o):
+            continue
         if not _row_matches_instrument(o, symbol, sym_id):
             continue
         if _order_side(o) != exit_side.upper():
@@ -273,14 +298,18 @@ def _reconcile_single_trade(
     Returns summary dict of the action taken.
     """
     trade_db_id = str(trade["id"])
+    bot_trade_uuid = str(trade.get("bot_trade_uuid") or trade_db_id)
     symbol = trade["symbol"]
     sym_id = _resolve_sym_id(symbol, trade.get("sym_id"))
-    entry_order_id = str(trade.get("broker_order_id") or "")
-    entry_side = (trade.get("entry_side") or trade.get("side") or "BUY").upper()
+    entry_order_id = str(trade.get("entry_order_id") or trade.get("broker_order_id") or "")
+    entry_side = (trade.get("entry_order_side") or trade.get("entry_side") or trade.get("side") or "BUY").upper()
     trading_mode = (trade.get("trading_mode") or ("SELLER" if entry_side == "SELL" else "BUYER")).upper()
-    exit_side = (trade.get("exit_side") or ("BUY" if entry_side == "SELL" else "SELL")).upper()
-    original_qty = _safe_int(trade.get("qty"), 0)
-    prev_exit_qty = _safe_int(trade.get("executed_exit_qty"), 0)
+    exit_side = (trade.get("exit_order_side") or trade.get("exit_side") or ("BUY" if entry_side == "SELL" else "SELL")).upper()
+    original_qty = _safe_int(trade.get("entry_requested_qty") or trade.get("qty"), 0)
+    prev_exit_qty = _safe_int(trade.get("exit_filled_qty") if trade.get("exit_filled_qty") is not None else trade.get("executed_exit_qty"), 0)
+    stored_exit_ids = {str(x) for x in (trade.get("exit_order_ids") or []) if x}
+    if trade.get("exit_order_id"):
+        stored_exit_ids.add(str(trade["exit_order_id"]))
     sl_order_id = trade.get("sl_order_id")
     if not sl_order_id or sl_order_id == "UNKNOWN":
         # Check running_bots or broker open orders
@@ -299,39 +328,74 @@ def _reconcile_single_trade(
 
     entry_ts = _parse_ts(trade.get("entry_timestamp") or trade.get("created_at"))
 
-    # 1. Verify actual entry execution price & qty
+    # 1. Verify actual entry execution price & qty (deduplicated by tradeId)
     entry_fills = [
         tr for tr in trades
         if str(tr.get("orderId") or tr.get("orderid") or "") == entry_order_id
     ]
-    executed_entry_qty = _safe_int(trade.get("executed_entry_qty"), original_qty) or original_qty
+    executed_entry_qty = _safe_int(trade.get("entry_filled_qty") or trade.get("executed_entry_qty"), original_qty) or original_qty
     avg_entry_price = _safe_float(trade.get("executed_price"), 0.0) or 0.0
     entry_trade_ids: list[str] = []
+    entry_order_records: list[dict] = list(trade.get("entry_order_records") or [])
+    seen_entry_tids: set[str] = set()
+    first_entry_ts: datetime.datetime | None = None
 
     if entry_fills:
         tot_q = 0
         tot_val = 0.0
+        fresh_entry_records: list[dict] = []
         for tr in entry_fills:
             q = _safe_int(tr.get("qty") or tr.get("fillQty"), 0)
             p = _safe_float(tr.get("price") or tr.get("fillPrice"), 0.0) or 0.0
             tid = tr.get("tradeId") or tr.get("fillId") or tr.get("id")
-            if tid:
-                entry_trade_ids.append(str(tid))
+            tid_s = str(tid) if tid else None
+            if tid_s:
+                if tid_s in seen_entry_tids:
+                    continue
+                seen_entry_tids.add(tid_s)
+                entry_trade_ids.append(tid_s)
             if q > 0 and p > 0:
                 tot_q += q
                 tot_val += q * p
+                ts_e = _parse_ts(tr.get("exchTime") or tr.get("time") or tr.get("timestamp"))
+                if ts_e and (first_entry_ts is None or ts_e < first_entry_ts):
+                    first_entry_ts = ts_e
+                fresh_entry_records.append({
+                    "order_id": entry_order_id,
+                    "trade_id": tid_s,
+                    "side": entry_side,
+                    "filled_qty": q,
+                    "price": round(p, 2),
+                    "timestamp": ts_e.isoformat() if ts_e else None,
+                })
         if tot_q > 0:
             executed_entry_qty = tot_q
             avg_entry_price = round(tot_val / tot_q, 2)
+            entry_order_records = fresh_entry_records
     else:
         for o in orders:
             if str(o.get("orderId") or o.get("orderid") or "") == entry_order_id:
                 fq = _safe_int(o.get("fillQty") or o.get("filledQty"), 0)
                 ap = _safe_float(o.get("avgPrice") or o.get("fillPrice") or o.get("price"), 0.0)
-                if fq > 0:
+                st_e = _order_status(o)
+                if st_e in ("rejected", "cancelled", "canceled") and fq == 0:
+                    executed_entry_qty = 0
+                elif fq > 0:
                     executed_entry_qty = fq
                 if ap and ap > 0:
                     avg_entry_price = round(ap, 2)
+                ts_o = _parse_ts(o.get("exchTime") or o.get("orderTime") or o.get("time"))
+                if ts_o and (first_entry_ts is None or ts_o < first_entry_ts):
+                    first_entry_ts = ts_o
+                if fq > 0 and ap and ap > 0 and not entry_order_records:
+                    entry_order_records = [{
+                        "order_id": entry_order_id,
+                        "trade_id": None,
+                        "side": entry_side,
+                        "filled_qty": fq,
+                        "price": round(ap, 2),
+                        "timestamp": ts_o.isoformat() if ts_o else None,
+                    }]
                 break
 
     # 2. Check actual broker position for this instrument
@@ -343,14 +407,39 @@ def _reconcile_single_trade(
         else:
             broker_open_qty = max(0, -net_qty)
     else:
+        net_qty = 0
         broker_open_qty = 0
 
-    # 3. Collect actual exit fills / orders not belonging to other trades
+    # 3. Collect ONLY verified bot-owned exit fills / orders (never match manual/unknown orders)
     used_order_ids, used_trade_ids = _collect_prior_attributed_ids(user_id, symbol, trade_db_id)
+
+    order_by_id: dict[str, dict] = {}
+    for o in orders:
+        oid_k = str(o.get("orderId") or o.get("orderid") or "")
+        if oid_k:
+            order_by_id[oid_k] = o
+
+    def _is_verified_bot_exit(oid: str, row: dict | None = None) -> bool:
+        if not oid or oid == entry_order_id or oid in used_order_ids:
+            return False
+        if oid in stored_exit_ids:
+            return True
+        if sl_order_id and sl_order_id not in ("UNKNOWN", "NONE") and oid == str(sl_order_id):
+            return True
+        hint = _get_bot_exit_hint(user_id, oid)
+        if hint is not None:
+            h_uuid = hint.get("bot_trade_uuid")
+            if not h_uuid or h_uuid == bot_trade_uuid:
+                return True
+        ord_row = order_by_id.get(oid) or row
+        if ord_row and _is_bot_remark(ord_row):
+            return True
+        return False
 
     exit_fills: list[dict] = []
     exit_order_ids_seen: list[str] = []
     exit_trade_ids_seen: list[str] = []
+    seen_trade_keys: set[str] = set()
 
     for tr in trades:
         if not _row_matches_instrument(tr, symbol, sym_id):
@@ -359,20 +448,22 @@ def _reconcile_single_trade(
             continue
         oid = str(tr.get("orderId") or tr.get("orderid") or "")
         tid = str(tr.get("tradeId") or tr.get("fillId") or tr.get("id") or "")
-        if oid == entry_order_id or oid in used_order_ids:
+        if not _is_verified_bot_exit(oid, tr):
             continue
-        if tid and tid in used_trade_ids:
+        if tid and (tid in used_trade_ids or tid in seen_trade_keys):
             continue
         tr_ts = _parse_ts(tr.get("exchTime") or tr.get("time") or tr.get("timestamp"))
-        if entry_ts and tr_ts and tr_ts < (entry_ts - datetime.timedelta(seconds=60)):
+        if entry_ts and tr_ts and tr_ts < entry_ts:
             continue
+        if tid:
+            seen_trade_keys.add(tid)
         exit_fills.append(tr)
-        if oid and oid not in exit_order_ids_seen:
+        if oid not in exit_order_ids_seen:
             exit_order_ids_seen.append(oid)
         if tid and tid not in exit_trade_ids_seen:
             exit_trade_ids_seen.append(tid)
 
-    # Fallback / supplement from completed exit orders not covered by trades list
+    # Supplement from completed bot-owned exit orders not covered by trades list
     covered_order_ids = set(exit_order_ids_seen)
     completed_exit_orders: list[dict] = []
     for o in orders:
@@ -381,14 +472,14 @@ def _reconcile_single_trade(
         if _order_side(o) != exit_side:
             continue
         oid = str(o.get("orderId") or o.get("orderid") or "")
-        if not oid or oid == entry_order_id or oid in used_order_ids:
+        if not _is_verified_bot_exit(oid, o):
             continue
         st = _order_status(o)
         fq = _safe_int(o.get("fillQty") or o.get("filledQty"), 0)
         if st not in ("complete", "completed", "executed") and fq <= 0:
             continue
         o_ts = _parse_ts(o.get("exchTime") or o.get("orderTime") or o.get("time"))
-        if entry_ts and o_ts and o_ts < (entry_ts - datetime.timedelta(seconds=60)):
+        if entry_ts and o_ts and o_ts < entry_ts:
             continue
         completed_exit_orders.append(o)
         if oid not in exit_order_ids_seen:
@@ -398,57 +489,69 @@ def _reconcile_single_trade(
     latest_exit_ts: datetime.datetime | None = None
     total_exit_fill_qty = 0
     total_exit_fill_val = 0.0
+    per_order_ledger: dict[str, dict] = {}
 
     for tr in exit_fills:
+        oid = str(tr.get("orderId") or tr.get("orderid") or "")
         q = _safe_int(tr.get("qty") or tr.get("fillQty"), 0)
         p = _safe_float(tr.get("price") or tr.get("fillPrice"), 0.0) or 0.0
+        ts_val = _parse_ts(tr.get("exchTime") or tr.get("time") or tr.get("timestamp"))
         if q > 0 and p > 0:
             total_exit_fill_qty += q
             total_exit_fill_val += q * p
-        ts_val = _parse_ts(tr.get("exchTime") or tr.get("time") or tr.get("timestamp"))
+            rec = per_order_ledger.setdefault(oid, {
+                "order_id": oid,
+                "side": exit_side,
+                "filled_qty": 0,
+                "val": 0.0,
+                "timestamp": ts_val.isoformat() if ts_val else None,
+                "reason": _get_bot_exit_reason(user_id, oid) or ("SL_HIT" if sl_order_id and oid == str(sl_order_id) else "BOT_EXIT"),
+            })
+            rec["filled_qty"] += q
+            rec["val"] += q * p
         if ts_val and (latest_exit_ts is None or ts_val > latest_exit_ts):
             latest_exit_ts = ts_val
 
     for o in completed_exit_orders:
         oid = str(o.get("orderId") or o.get("orderid") or "")
+        ts_val = _parse_ts(o.get("exchTime") or o.get("orderTime") or o.get("time"))
+        if ts_val and (latest_exit_ts is None or ts_val > latest_exit_ts):
+            latest_exit_ts = ts_val
         if oid in covered_order_ids:
-            ts_val = _parse_ts(o.get("exchTime") or o.get("orderTime") or o.get("time"))
-            if ts_val and (latest_exit_ts is None or ts_val > latest_exit_ts):
-                latest_exit_ts = ts_val
             continue
         q = _safe_int(o.get("fillQty") or o.get("filledQty") or o.get("qty"), 0)
         p = _safe_float(o.get("avgPrice") or o.get("fillPrice") or o.get("price"), 0.0) or 0.0
         if q > 0 and p > 0:
             total_exit_fill_qty += q
             total_exit_fill_val += q * p
-        ts_val = _parse_ts(o.get("exchTime") or o.get("orderTime") or o.get("time"))
-        if ts_val and (latest_exit_ts is None or ts_val > latest_exit_ts):
-            latest_exit_ts = ts_val
+            per_order_ledger[oid] = {
+                "order_id": oid,
+                "side": exit_side,
+                "filled_qty": q,
+                "val": q * p,
+                "timestamp": ts_val.isoformat() if ts_val else None,
+                "reason": _get_bot_exit_reason(user_id, oid) or ("SL_HIT" if sl_order_id and oid == str(sl_order_id) else "BOT_EXIT"),
+            }
 
-    # Determine remaining & exited qty using BOTH exit execution fills and broker net position.
-    # If confirmed exit fills/orders for this trade cover executed_entry_qty, mark remaining_qty=0
-    # even if a new discretionary position was opened in the same option symbol.
-    if executed_entry_qty > 0 and total_exit_fill_qty >= executed_entry_qty:
-        remaining_qty = 0
-        executed_exit_qty = executed_entry_qty
-    else:
-        remaining_qty = min(broker_open_qty, executed_entry_qty) if executed_entry_qty > 0 else 0
-        if total_exit_fill_qty > 0 and executed_entry_qty > 0:
-            remaining_qty = min(remaining_qty, max(0, executed_entry_qty - total_exit_fill_qty))
-        executed_exit_qty = max(0, executed_entry_qty - remaining_qty)
+    exit_order_records = [
+        {
+            "order_id": r["order_id"],
+            "side": r["side"],
+            "filled_qty": r["filled_qty"],
+            "avg_price": round(r["val"] / r["filled_qty"], 2) if r["filled_qty"] > 0 else None,
+            "timestamp": r["timestamp"],
+            "reason": r["reason"],
+        }
+        for r in per_order_ledger.values()
+    ]
+
+    # Strict bot-owned remaining qty: computed ONLY from verified bot-owned fills
+    executed_exit_qty = min(executed_entry_qty, total_exit_fill_qty) if executed_entry_qty > 0 else total_exit_fill_qty
+    remaining_qty = max(0, executed_entry_qty - executed_exit_qty) if executed_entry_qty > 0 else 0
 
     pos_exit_avg = None
-    if pos is not None:
-        pos_exit_avg = (
-            _safe_float(pos.get("sellAvgPrice")) if entry_side == "BUY"
-            else _safe_float(pos.get("buyAvgPrice"))
-        )
-
     if total_exit_fill_qty > 0:
         avg_exit_price = round(total_exit_fill_val / total_exit_fill_qty, 2)
-    elif executed_exit_qty > 0 and pos_exit_avg and pos_exit_avg > 0:
-        # Fallback to broker position average exit price if fills weren't populated
-        avg_exit_price = round(pos_exit_avg, 2)
 
     # Current LTP for unrealized P&L
     pos_ltp = _safe_float(pos.get("ltp")) if pos else None
@@ -462,13 +565,19 @@ def _reconcile_single_trade(
         except Exception:
             pass
 
-    realized_pnl = _compute_pnl(trading_mode, entry_side, avg_entry_price, avg_exit_price, executed_exit_qty) if (avg_exit_price is not None and executed_exit_qty > 0) else 0.0
-    if executed_exit_qty > 0 and avg_exit_price is None and pos is not None and remaining_qty == 0:
-        pos_realised = _safe_float(pos.get("realised") or pos.get("realizedPnl"))
-        if pos_realised is not None:
-            realized_pnl = round(pos_realised, 2)
+    # Never use account-level pos["realised"] or pos_exit_avg for bot P&L.
+    if total_exit_fill_qty > 0 and executed_exit_qty > 0 and avg_entry_price > 0:
+        unrounded_exit_avg = total_exit_fill_val / total_exit_fill_qty
+        realized_pnl = _compute_pnl(trading_mode, entry_side, avg_entry_price, unrounded_exit_avg, executed_exit_qty)
+    else:
+        realized_pnl = 0.0
 
-    unrealized_pnl = _compute_pnl(trading_mode, entry_side, avg_entry_price, pos_ltp, remaining_qty) if (remaining_qty > 0 and pos_ltp is not None) else 0.0
+    unrealized_pnl = (
+        _compute_pnl(trading_mode, entry_side, avg_entry_price, pos_ltp, remaining_qty)
+        if (remaining_qty > 0 and pos_ltp is not None and avg_entry_price > 0)
+        else 0.0
+    )
+    total_gross_pnl = round(realized_pnl + unrealized_pnl, 2)
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
     # 4. Full Exit Detected (remaining_qty == 0)
@@ -500,8 +609,8 @@ def _reconcile_single_trade(
             )
             return {"id": trade_db_id, "status": "OPEN", "waiting_for_execution_evidence": True}
 
-        # Determine exit reason
-        exit_reason = "MANUAL_EXIT"
+        # Determine exit reason from bot-owned exit order hints or SL order ID
+        exit_reason = "BOT_EXIT"
         for oid in exit_order_ids_seen:
             hint = _get_bot_exit_reason(user_id, oid)
             if hint:
@@ -517,28 +626,45 @@ def _reconcile_single_trade(
             executed_exit_qty = 0
             realized_pnl = 0.0
 
-        # Cancel any remaining open protective SL order
+        # Cancel any remaining open protective SL order (only if verified bot-owned)
         if sl_order_id and sl_order_id not in ("UNKNOWN", "NONE"):
             if order_manager.is_sl_order_active(user_id, sl_order_id):
                 order_manager.cancel_order(user_id, sl_order_id)
 
         closed_at_iso = latest_exit_ts.isoformat() if latest_exit_ts else now_iso
+        entry_exec_iso = (
+            first_entry_ts.isoformat()
+            if first_entry_ts is not None
+            else (trade.get("entry_execution_time") or trade.get("entry_order_timestamp") or trade.get("entry_timestamp") or trade.get("created_at"))
+        )
 
+        pnl_ver_status = "VERIFIED" if (is_entry_rejected or (avg_exit_price is not None and avg_entry_price > 0)) else "UNVERIFIED"
         update_payload = {
             "status": "CLOSED",
+            "reconciliation_status": "CLOSED",
+            "pnl_verification_status": pnl_ver_status,
             "sym_id": sym_id,
             "executed_entry_qty": executed_entry_qty,
+            "entry_filled_qty": executed_entry_qty,
             "executed_exit_qty": executed_exit_qty,
+            "exit_filled_qty": executed_exit_qty,
             "remaining_qty": 0,
+            "remaining_bot_qty": 0,
             "executed_price": round(avg_entry_price, 2),
             "exit_price": round(avg_exit_price, 2) if avg_exit_price is not None else None,
             "realized_pnl": realized_pnl,
             "unrealized_pnl": 0.0,
+            "total_gross_pnl": realized_pnl,
             "exit_reason": exit_reason,
+            "entry_execution_time": entry_exec_iso,
+            "exit_execution_time": closed_at_iso,
+            "exit_order_timestamp": closed_at_iso,
             "closed_at": closed_at_iso,
             "last_synced_at": now_iso,
             "exit_order_id": exit_order_ids_seen[-1] if exit_order_ids_seen else None,
             "exit_order_ids": exit_order_ids_seen,
+            "entry_order_records": entry_order_records,
+            "exit_order_records": exit_order_records,
             "broker_trade_ids": exit_trade_ids_seen or entry_trade_ids,
             "broker_trade_id": (exit_trade_ids_seen[-1] if exit_trade_ids_seen else (entry_trade_ids[-1] if entry_trade_ids else None)),
         }
@@ -581,19 +707,51 @@ def _reconcile_single_trade(
         )
         return {"id": trade_db_id, "status": "CLOSED", "exit_reason": exit_reason, "remaining_qty": 0}
 
-    # 5. Partial Exit or Open Position Update
+    # 5. Ambiguous Ownership Check: if broker_open_qty < remaining_bot_qty without verified bot exit,
+    #    allow VERIFIED only when baseline_net_qty accounts for the exact netQty; otherwise AMBIGUOUS.
+    baseline_net_qty = trade.get("baseline_net_qty")
+    bot_signed_delta = remaining_qty if entry_side == "BUY" else -remaining_qty
+    baseline_verified = (
+        baseline_net_qty is not None
+        and net_qty == (_safe_int(baseline_net_qty, 0) + bot_signed_delta)
+    )
+    is_ambiguous = (broker_open_qty < remaining_qty) and (not baseline_verified)
+    reconcile_status = "AMBIGUOUS" if is_ambiguous else "VERIFIED"
+    if is_ambiguous:
+        logging.warning(
+            f"[BROKER SYNC AMBIGUOUS] user={user_id} sym={symbol} bot_uuid={bot_trade_uuid} "
+            f"entry_order={entry_order_id}: broker_open_qty={broker_open_qty} < remaining_bot_qty={remaining_qty} "
+            f"without verified bot exit execution. Keeping OPEN and monitoring."
+        )
+
+    # 6. Partial Bot Exit or Open Position Update
     partial_changed = executed_exit_qty > prev_exit_qty
+    pnl_ver_status = "UNVERIFIED" if is_ambiguous else ("VERIFIED" if avg_entry_price > 0 and executed_entry_qty > 0 else "UNVERIFIED")
+    entry_exec_iso_open = (
+        first_entry_ts.isoformat()
+        if first_entry_ts is not None
+        else (trade.get("entry_execution_time") or trade.get("entry_order_timestamp") or trade.get("entry_timestamp") or trade.get("created_at"))
+    )
     update_payload = {
         "status": "OPEN",
+        "reconciliation_status": reconcile_status,
+        "pnl_verification_status": pnl_ver_status,
         "sym_id": sym_id,
         "executed_entry_qty": executed_entry_qty,
+        "entry_filled_qty": executed_entry_qty,
         "executed_exit_qty": executed_exit_qty,
+        "exit_filled_qty": executed_exit_qty,
         "remaining_qty": remaining_qty,
+        "remaining_bot_qty": remaining_qty,
         "executed_price": round(avg_entry_price, 2),
         "realized_pnl": realized_pnl,
         "unrealized_pnl": unrealized_pnl,
+        "total_gross_pnl": total_gross_pnl,
+        "entry_execution_time": entry_exec_iso_open,
         "last_synced_at": now_iso,
         "exit_order_ids": exit_order_ids_seen,
+        "entry_order_records": entry_order_records,
+        "exit_order_records": exit_order_records,
         "broker_trade_ids": exit_trade_ids_seen or entry_trade_ids,
     }
     if avg_exit_price is not None and executed_exit_qty > 0:
@@ -628,15 +786,22 @@ def _reconcile_single_trade(
             f"exited={executed_exit_qty} remaining={remaining_qty} realized_pnl={realized_pnl}"
         )
 
-    # Sync running_bots active_trade qty/sl_order_id if bot is running
+    # Sync running_bots active_trade qty/sl_order_id if bot is running (match by exact ID, never symbol)
     try:
         import main
         with main.bot_lock:
             bot = main.running_bots.get(user_id)
-            if bot and bot.get("active_trade") and str(bot["active_trade"].get("buy_order_id")) == entry_order_id:
-                bot["active_trade"]["trade_qty"] = remaining_qty
-                if sl_order_id:
-                    bot["active_trade"]["sl_order_id"] = sl_order_id
+            if bot and bot.get("active_trade"):
+                cur = bot["active_trade"]
+                if (
+                    str(cur.get("bot_trade_uuid") or "") == bot_trade_uuid
+                    or str(cur.get("db_trade_id") or "") == trade_db_id
+                    or str(cur.get("buy_order_id") or "") == entry_order_id
+                ):
+                    cur["trade_qty"] = remaining_qty
+                    cur["remaining_bot_qty"] = remaining_qty
+                    if sl_order_id:
+                        cur["sl_order_id"] = sl_order_id
     except Exception:
         pass
 
@@ -647,9 +812,12 @@ def _reconcile_single_trade(
     )
     return {
         "id": trade_db_id,
+        "bot_trade_uuid": bot_trade_uuid,
         "status": "OPEN",
+        "reconciliation_status": reconcile_status,
         "executed_exit_qty": executed_exit_qty,
         "remaining_qty": remaining_qty,
+        "remaining_bot_qty": remaining_qty,
         "realized_pnl": realized_pnl,
         "unrealized_pnl": unrealized_pnl,
     }
@@ -841,6 +1009,7 @@ def build_active_trade_from_db_row(user_id: str, trade: dict) -> dict:
         protective_opt_sl = _safe_float(trade.get("sl"), None)
 
     return {
+        "bot_trade_uuid": str(trade.get("bot_trade_uuid") or trade["id"]),
         "db_trade_id": str(trade["id"]),
         "opt_tok": sym_id or "",
         "opt_sym": symbol,
@@ -849,6 +1018,9 @@ def build_active_trade_from_db_row(user_id: str, trade: dict) -> dict:
         "lots": _safe_int(trade.get("lots"), 1),
         "lot_size_used": _safe_int(trade.get("lot_size_used"), 0),
         "trade_qty": remaining_qty,
+        "remaining_bot_qty": _safe_int(trade.get("remaining_bot_qty"), remaining_qty),
+        "baseline_net_qty": _safe_int(trade.get("baseline_net_qty"), None) if trade.get("baseline_net_qty") is not None else None,
+        "entry_epoch": _parse_ts(trade.get("entry_order_timestamp") or trade.get("entry_timestamp") or trade.get("created_at")).timestamp() if _parse_ts(trade.get("entry_order_timestamp") or trade.get("entry_timestamp") or trade.get("created_at")) else 0.0,
         "original_qty": _safe_int(trade.get("qty"), remaining_qty),
         "entry_price": float(trade.get("executed_price") or 0.0),
         "index_entry_price": _safe_float(trade.get("index_entry_price"), None),
@@ -868,6 +1040,205 @@ def build_active_trade_from_db_row(user_id: str, trade: dict) -> dict:
         "opt_type": opt_type,
         "signal_direction": signal_direction,
         "strategy_name": trade.get("strategy_name"),
+    }
+
+
+def normalize_trade_for_display(
+    raw_t: dict,
+    user_id: str,
+    current_ltp: float | None = None,
+    monitoring_status: str | None = None,
+    last_index_ltp_update: float | None = None,
+    last_sync_at: str | None = None,
+) -> dict:
+    """
+    Single shared P&L and execution-ledger normalization service used by BOTH
+    the Client Dashboard (/api/trades) and Admin Panel (/admin/broker-trades).
+    Never invents charges; marks ambiguous/missing ownership as UNVERIFIED.
+    """
+    t = dict(raw_t)
+    status_up = str(t.get("status") or "OPEN").upper()
+    entry_side = str(t.get("entry_order_side") or t.get("entry_side") or t.get("side") or "BUY").upper()
+    trading_mode = session_manager.normalize_trading_mode(
+        t.get("trading_mode") or ("SELLER" if entry_side == "SELL" else "BUYER")
+    )
+    exit_side = str(t.get("exit_order_side") or t.get("exit_side") or ("BUY" if entry_side == "SELL" else "SELL")).upper()
+    is_seller = (trading_mode == "SELLER") or (entry_side == "SELL")
+
+    orig_qty = _safe_int(t.get("entry_requested_qty") if t.get("entry_requested_qty") is not None else t.get("qty"), 0)
+    entry_qty = _safe_int(t.get("entry_filled_qty") if t.get("entry_filled_qty") is not None else (t.get("executed_entry_qty") or orig_qty), 0)
+    exit_reason_up = str(t.get("exit_reason") or "").upper()
+    raw_exit_qty = t.get("exit_filled_qty") if t.get("exit_filled_qty") is not None else t.get("executed_exit_qty")
+    if raw_exit_qty is not None and (_safe_int(raw_exit_qty, 0) > 0 or status_up == "OPEN" or exit_reason_up == "ENTRY_REJECTED"):
+        exit_qty = _safe_int(raw_exit_qty, 0)
+    elif status_up == "CLOSED" and (t.get("exit_price") is not None or t.get("closed_at") is not None):
+        exit_qty = entry_qty
+    else:
+        exit_qty = 0
+
+    rem_raw = t.get("remaining_bot_qty") if t.get("remaining_bot_qty") is not None else t.get("remaining_qty")
+    rem_qty = _safe_int(rem_raw, 0) if rem_raw is not None else (0 if status_up == "CLOSED" else max(0, entry_qty - exit_qty))
+
+    entry_price = float(_safe_float(t.get("executed_price"), 0.0) or 0.0)
+    exit_price = _safe_float(t.get("exit_price"), None)
+
+    recon_status = str(t.get("reconciliation_status") or ("CLOSED" if status_up == "CLOSED" else "VERIFIED")).upper()
+    is_ambiguous = (recon_status == "AMBIGUOUS")
+
+    exit_recs = list(t.get("exit_order_records") or [])
+    if exit_recs and entry_price > 0:
+        rec_realized = 0.0
+        rec_qty = 0
+        rec_val = 0.0
+        for r in exit_recs:
+            if not isinstance(r, dict):
+                continue
+            rq = _safe_int(r.get("filled_qty"), 0)
+            rp = _safe_float(r.get("avg_price") if r.get("avg_price") is not None else r.get("price"), None)
+            if rq > 0 and rp is not None:
+                rec_qty += rq
+                rec_val += rq * rp
+                rec_realized += ((entry_price - rp) if is_seller else (rp - entry_price)) * rq
+        if rec_qty > 0:
+            realized_pnl = round(rec_realized, 2)
+            if exit_price is None:
+                exit_price = round(rec_val / rec_qty, 2)
+        else:
+            realized_pnl = float(_safe_float(t.get("realized_pnl"), 0.0) or 0.0)
+    elif t.get("realized_pnl") is not None and (float(t["realized_pnl"]) != 0.0 or status_up == "CLOSED" or exit_qty > 0):
+        realized_pnl = float(t["realized_pnl"])
+    elif exit_price is not None and exit_qty > 0 and entry_price > 0:
+        realized_pnl = round(((entry_price - exit_price) if is_seller else (exit_price - entry_price)) * exit_qty, 2)
+    else:
+        realized_pnl = 0.0
+
+    if status_up == "OPEN" and rem_qty > 0 and current_ltp is not None and entry_price > 0 and not is_ambiguous:
+        unrealized_pnl = round(((entry_price - float(current_ltp)) if is_seller else (float(current_ltp) - entry_price)) * rem_qty, 2)
+    elif status_up == "OPEN" and not is_ambiguous:
+        unrealized_pnl = float(_safe_float(t.get("unrealized_pnl"), 0.0) or 0.0)
+    else:
+        unrealized_pnl = 0.0
+
+    total_gross_pnl = round(realized_pnl + unrealized_pnl, 2)
+
+    if is_ambiguous:
+        pnl_ver = "UNVERIFIED"
+    elif status_up == "CLOSED":
+        pnl_ver = "VERIFIED" if (exit_reason_up == "ENTRY_REJECTED" or (exit_price is not None and entry_price > 0)) else "UNVERIFIED"
+    else:
+        pnl_ver = "VERIFIED" if (entry_price > 0 and entry_qty > 0) else "UNVERIFIED"
+
+    brokerage_charges = _safe_float(t.get("brokerage_charges"), None)
+    net_pnl = round(total_gross_pnl - brokerage_charges, 2) if brokerage_charges is not None else None
+
+    t_uuid = str(t.get("bot_trade_uuid") or t.get("id") or "")
+    entry_oid = str(t.get("entry_order_id") or t.get("broker_order_id") or "")
+
+    # ── Broker-confirmed Entry & Exit Execution Timestamps (UTC + Asia/Kolkata IST) ──
+    entry_recs = list(t.get("entry_order_records") or [])
+    entry_rec_ts = [
+        _parse_ts(r.get("timestamp"))
+        for r in entry_recs
+        if isinstance(r, dict) and r.get("timestamp")
+    ]
+    entry_rec_ts = [x for x in entry_rec_ts if x is not None]
+    if entry_rec_ts:
+        entry_dt = min(entry_rec_ts)
+        entry_time_source = "BROKER_FILL"
+    else:
+        raw_entry_ts = t.get("entry_execution_time") or t.get("entry_order_timestamp") or t.get("entry_timestamp") or t.get("created_at")
+        entry_dt = _parse_ts(raw_entry_ts)
+        entry_time_source = "ORDER_FALLBACK" if entry_dt is not None else "NONE"
+
+    if status_up == "CLOSED" and not is_ambiguous:
+        exit_rec_ts = [
+            _parse_ts(r.get("timestamp"))
+            for r in exit_recs
+            if isinstance(r, dict) and r.get("timestamp")
+        ]
+        exit_rec_ts = [x for x in exit_rec_ts if x is not None]
+        if exit_rec_ts:
+            exit_dt = max(exit_rec_ts)
+            exit_time_source = "BROKER_FILL"
+        else:
+            raw_exit_ts = t.get("exit_execution_time") or t.get("exit_order_timestamp") or t.get("closed_at")
+            exit_dt = _parse_ts(raw_exit_ts)
+            exit_time_source = "ORDER_FALLBACK" if exit_dt is not None else "NONE"
+    else:
+        exit_dt = None
+        exit_time_source = "NONE"
+
+    import pytz
+    ist_tz = pytz.timezone("Asia/Kolkata")
+    if entry_dt is not None:
+        entry_ist = entry_dt.astimezone(ist_tz)
+        entry_date_ist = entry_ist.strftime("%d %b %Y")
+        entry_time_ist = entry_ist.strftime("%H:%M:%S")
+        entry_datetime_ist = f"{entry_date_ist}, {entry_time_ist}"
+        entry_exec_utc = entry_dt.astimezone(datetime.timezone.utc).isoformat()
+    else:
+        entry_date_ist = "--"
+        entry_time_ist = "--"
+        entry_datetime_ist = "--"
+        entry_exec_utc = None
+
+    if exit_dt is not None:
+        exit_ist = exit_dt.astimezone(ist_tz)
+        exit_date_ist = exit_ist.strftime("%d %b %Y")
+        exit_time_ist = exit_ist.strftime("%H:%M:%S")
+        exit_datetime_ist = f"{exit_date_ist}, {exit_time_ist}"
+        exit_exec_utc = exit_dt.astimezone(datetime.timezone.utc).isoformat()
+    else:
+        exit_date_ist = "--"
+        exit_time_ist = "--"
+        exit_datetime_ist = "--"
+        exit_exec_utc = None
+
+    return {
+        **t,
+        "bot_trade_uuid": t_uuid,
+        "entry_order_id": entry_oid,
+        "entry_execution_time": entry_exec_utc,
+        "exit_execution_time": exit_exec_utc,
+        "entry_order_timestamp": t.get("entry_order_timestamp") or entry_exec_utc,
+        "exit_order_timestamp": t.get("exit_order_timestamp") or exit_exec_utc,
+        "entry_date_ist": entry_date_ist,
+        "entry_time_ist": entry_time_ist,
+        "entry_datetime_ist": entry_datetime_ist,
+        "exit_date_ist": exit_date_ist,
+        "exit_time_ist": exit_time_ist,
+        "exit_datetime_ist": exit_datetime_ist,
+        "entry_time_source": entry_time_source,
+        "exit_time_source": exit_time_source,
+        "trading_mode": trading_mode,
+        "entry_side": entry_side,
+        "entry_order_side": entry_side,
+        "exit_side": exit_side,
+        "exit_order_side": exit_side,
+        "original_qty": orig_qty,
+        "entry_requested_qty": orig_qty,
+        "executed_entry_qty": entry_qty,
+        "entry_filled_qty": entry_qty,
+        "executed_exit_qty": exit_qty,
+        "exit_filled_qty": exit_qty,
+        "remaining_qty": rem_qty,
+        "remaining_bot_qty": rem_qty,
+        "executed_price": round(entry_price, 2),
+        "exit_price": round(exit_price, 2) if exit_price is not None else None,
+        "current_ltp": current_ltp,
+        "realized_pnl": round(realized_pnl, 2),
+        "unrealized_pnl": round(unrealized_pnl, 2) if status_up == "OPEN" else 0.0,
+        "total_gross_pnl": total_gross_pnl,
+        "brokerage_charges": round(brokerage_charges, 2) if brokerage_charges is not None else None,
+        "net_pnl": net_pnl,
+        "reconciliation_status": recon_status,
+        "pnl_verification_status": pnl_ver,
+        "entry_order_records": list(t.get("entry_order_records") or []),
+        "exit_order_records": exit_recs,
+        "exit_reason": t.get("exit_reason") or ("CLOSED" if status_up == "CLOSED" else None),
+        "monitoring_status": monitoring_status or ("CLOSED" if status_up == "CLOSED" else "IDLE"),
+        "last_index_ltp_update": last_index_ltp_update,
+        "last_reconciliation_timestamp": t.get("last_synced_at") or last_sync_at,
     }
 
 

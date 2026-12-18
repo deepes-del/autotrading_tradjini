@@ -1446,8 +1446,10 @@
           const rows = openTrades.map(t => {
             const uPnl = Number(t.unrealized_pnl || 0);
             const rPnl = Number(t.realized_pnl || 0);
-            const uCls = uPnl >= 0 ? 'pnl-pos' : 'pnl-neg';
-            const rCls = rPnl >= 0 ? 'pnl-pos' : 'pnl-neg';
+            const gPnl = t.total_gross_pnl != null ? Number(t.total_gross_pnl) : (rPnl + uPnl);
+            const pnlVer = String(t.pnl_verification_status || 'UNVERIFIED').toUpperCase();
+            const isUnver = (pnlVer === 'UNVERIFIED');
+            const uCls = isUnver ? '' : (uPnl >= 0 ? 'pnl-pos' : 'pnl-neg');
             const partialInfo = (t.executed_exit_qty > 0)
               ? `<br><small style="color:#fcd34d">Exited ${t.executed_exit_qty} / ${t.executed_entry_qty}</small>`
               : '';
@@ -1457,15 +1459,17 @@
             const protLabel = t.sl_protection_mode === 'OPTION_SL_PROTECTION'
               ? `Option SL${t.protective_option_sl != null ? ' (₹' + Number(t.protective_option_sl).toFixed(2) + ')' : ''}`
               : 'Index Only';
+            const entryDtIst = t.entry_datetime_ist || '--';
+            const exitDtIst  = t.exit_datetime_ist || '--';
             return `<tr>
-              <td><strong>${escapeHtml(t.symbol)}</strong>${partialInfo}<br><small style="color:#64748b">${escapeHtml(t.index_name || '')} · ${escapeHtml(t.strategy_name || '')}</small></td>
+              <td><strong>${escapeHtml(t.symbol)}</strong>${partialInfo}<br><small style="color:#64748b">${escapeHtml(t.index_name || '')} · ${escapeHtml(t.strategy_name || '')}</small><br><small style="color:#94a3b8">In: ${escapeHtml(entryDtIst)} · Out: ${escapeHtml(exitDtIst)}</small></td>
               <td><span class="pill ${t.trading_mode === 'SELLER' ? 'pill-warn' : 'pill-ok'}">${escapeHtml(t.trading_mode)} (${escapeHtml(t.entry_side)})</span></td>
-              <td>${t.remaining_qty} / ${t.executed_entry_qty}</td>
+              <td>${t.remaining_bot_qty ?? t.remaining_qty} / ${t.entry_filled_qty ?? t.executed_entry_qty}</td>
               <td>₹${Number(t.executed_price || 0).toFixed(2)}</td>
               <td>${t.current_ltp != null ? '₹' + Number(t.current_ltp).toFixed(2) : '—'}</td>
               <td>${idxInfo}<br><small style="color:#94a3b8">${escapeHtml(t.risk_reward_ratio || '1:2')} · ${escapeHtml(protLabel)}</small></td>
-              <td class="${uCls}">${formatInr(uPnl)}</td>
-              <td><span class="pill">${escapeHtml(t.status || 'OPEN')}</span></td>
+              <td class="${uCls}">${isUnver ? 'UNVERIFIED' : formatInr(uPnl)}<br><small style="color:#94a3b8">R: ${formatInr(rPnl)} · Total: ${isUnver ? 'UNVERIFIED' : formatInr(gPnl)}</small></td>
+              <td><span class="pill">${escapeHtml(t.status || 'OPEN')}</span><br><small style="color:${isUnver ? '#f59e0b' : '#10b981'}">${escapeHtml(pnlVer)}</small></td>
             </tr>`;
           }).join('');
           openWrap.innerHTML = `<table class="trades-table">
@@ -1484,23 +1488,28 @@
         } else {
           const rows = history.map(t => {
             const rPnl = Number(t.realized_pnl || 0);
-            const rCls = rPnl >= 0 ? 'pnl-pos' : 'pnl-neg';
-            const dtStr = t.closed_at || t.created_at;
-            const ts = dtStr ? new Date(dtStr).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }) : '—';
+            const pnlVer = String(t.pnl_verification_status || 'UNVERIFIED').toUpperCase();
+            const isUnver = (pnlVer === 'UNVERIFIED');
+            const rCls = isUnver ? '' : (rPnl >= 0 ? 'pnl-pos' : 'pnl-neg');
+            const entryDtIst = t.entry_datetime_ist || '--';
+            const exitDtIst  = t.exit_datetime_ist || '--';
+            const slDisp     = t.index_sl != null ? Number(t.index_sl).toFixed(2) : (t.sl != null ? '₹' + Number(t.sl).toFixed(2) : '--');
+            const tgtDisp    = t.index_target != null ? Number(t.index_target).toFixed(2) : (t.target != null ? '₹' + Number(t.target).toFixed(2) : '--');
             return `<tr>
-              <td style="color:#94a3b8">${escapeHtml(ts)}</td>
+              <td style="color:#94a3b8;font-size:.76rem">In: ${escapeHtml(entryDtIst)}<br>Out: ${escapeHtml(exitDtIst)}</td>
               <td><strong>${escapeHtml(t.symbol)}</strong></td>
               <td><span class="pill ${t.trading_mode === 'SELLER' ? 'pill-warn' : 'pill-ok'}">${escapeHtml(t.trading_mode)} (${escapeHtml(t.entry_side)})</span></td>
-              <td>${t.executed_exit_qty} / ${t.executed_entry_qty}</td>
+              <td>${t.exit_filled_qty ?? t.executed_exit_qty} / ${t.entry_filled_qty ?? t.executed_entry_qty}</td>
               <td>₹${Number(t.executed_price || 0).toFixed(2)}</td>
               <td>${t.exit_price != null ? '₹' + Number(t.exit_price).toFixed(2) : '—'}</td>
-              <td class="${rCls}">${formatInr(rPnl)}</td>
-              <td><span class="pill">${escapeHtml(t.exit_reason || 'CLOSED')}</span></td>
+              <td style="font-size:.76rem">${escapeHtml(slDisp)} / ${escapeHtml(tgtDisp)}</td>
+              <td class="${rCls}">${isUnver ? 'UNVERIFIED' : formatInr(rPnl)}</td>
+              <td><span class="pill">${escapeHtml(t.exit_reason || 'CLOSED')}</span><br><small style="color:${isUnver ? '#f59e0b' : '#10b981'}">${escapeHtml(pnlVer)}</small></td>
             </tr>`;
           }).join('');
           histWrap.innerHTML = `<table class="trades-table">
             <thead><tr>
-              <th>Time</th><th>Symbol</th><th>Mode</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Realized P&amp;L</th><th>Reason</th>
+              <th>Entry / Exit (IST)</th><th>Symbol</th><th>Mode</th><th>Qty</th><th>Entry</th><th>Exit</th><th>SL / Target</th><th>Realized P&amp;L</th><th>Reason</th>
             </tr></thead>
             <tbody>${rows}</tbody>
           </table>`;

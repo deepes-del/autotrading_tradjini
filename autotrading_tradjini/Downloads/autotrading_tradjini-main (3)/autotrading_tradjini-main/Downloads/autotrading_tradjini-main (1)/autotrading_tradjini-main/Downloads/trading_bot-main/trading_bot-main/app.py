@@ -738,65 +738,28 @@ def get_user_trades_api(session_token: str, sync: bool = False):
     total_unrealized_pnl = 0.0
 
     for raw_t in rows:
-        t = dict(raw_t)
-        status_up = str(t.get("status") or "OPEN").upper()
-        entry_side = str(t.get("entry_side") or t.get("side") or "BUY").upper()
-        trading_mode = normalize_trading_mode(t.get("trading_mode") or ("SELLER" if entry_side == "SELL" else "BUYER"))
-        exit_side = str(t.get("exit_side") or ("BUY" if entry_side == "SELL" else "SELL")).upper()
-        orig_qty = int(t.get("qty") or 0)
-        entry_qty = int(t.get("executed_entry_qty") or orig_qty)
-        raw_exit_qty = t.get("executed_exit_qty")
-        exit_reason_up = str(t.get("exit_reason") or "").upper()
-        if raw_exit_qty is not None and (int(raw_exit_qty) > 0 or status_up == "OPEN" or exit_reason_up == "ENTRY_REJECTED"):
-            exit_qty = int(raw_exit_qty)
-        elif status_up == "CLOSED" and (t.get("exit_price") is not None or t.get("closed_at") is not None):
-            exit_qty = entry_qty
-        else:
-            exit_qty = 0
-        rem_qty = int(t.get("remaining_qty")) if t.get("remaining_qty") is not None else (0 if status_up == "CLOSED" else max(0, entry_qty - exit_qty))
-        entry_price = float(t.get("executed_price") or 0.0)
-        exit_price = float(t["exit_price"]) if t.get("exit_price") is not None else None
-        is_seller = (trading_mode == "SELLER") or (entry_side == "SELL")
+        status_up = str(raw_t.get("status") or "OPEN").upper()
+        rem_raw = raw_t.get("remaining_bot_qty") if raw_t.get("remaining_bot_qty") is not None else raw_t.get("remaining_qty")
+        rem_qty = int(rem_raw) if rem_raw is not None else (0 if status_up == "CLOSED" else int(raw_t.get("executed_entry_qty") or raw_t.get("qty") or 0))
 
-        # Realized P&L
-        if t.get("realized_pnl") is not None and (float(t["realized_pnl"]) != 0.0 or status_up == "CLOSED" or exit_qty > 0):
-            realized_pnl = float(t["realized_pnl"])
-        elif exit_price is not None and exit_qty > 0:
-            realized_pnl = round(((entry_price - exit_price) if is_seller else (exit_price - entry_price)) * exit_qty, 2)
-        else:
-            realized_pnl = 0.0
-
-        # Live LTP & Unrealized P&L for open trades (approved accounts only)
+        # Live LTP for open trades (approved accounts only)
         current_ltp = None
-        unrealized_pnl = float(t.get("unrealized_pnl") or 0.0)
         if status_up == "OPEN" and rem_qty > 0 and is_account_approved(user_id):
-            sym_id = t.get("sym_id") or broker_sync._resolve_sym_id(t.get("symbol"), None)
+            sym_id = raw_t.get("sym_id") or broker_sync._resolve_sym_id(raw_t.get("symbol"), None)
             if sym_id:
                 try:
-                    ltp_val = data_fetcher.get_ltp(user_id, "NFO", t.get("symbol", ""), str(sym_id))
+                    ltp_val = data_fetcher.get_ltp(user_id, "NFO", raw_t.get("symbol", ""), str(sym_id))
                     if ltp_val is not None:
                         current_ltp = float(ltp_val)
-                        unrealized_pnl = round(
-                            ((entry_price - current_ltp) if is_seller else (current_ltp - entry_price)) * rem_qty,
-                            2,
-                        )
                 except Exception:
                     pass
 
-        normalized = {
-            **t,
-            "trading_mode": trading_mode,
-            "entry_side": entry_side,
-            "exit_side": exit_side,
-            "original_qty": orig_qty,
-            "executed_entry_qty": entry_qty,
-            "executed_exit_qty": exit_qty,
-            "remaining_qty": rem_qty,
-            "current_ltp": current_ltp,
-            "realized_pnl": round(realized_pnl, 2),
-            "unrealized_pnl": round(unrealized_pnl, 2) if status_up == "OPEN" else 0.0,
-            "exit_reason": t.get("exit_reason") or ("CLOSED" if status_up == "CLOSED" else None),
-        }
+        normalized = broker_sync.normalize_trade_for_display(
+            raw_t,
+            user_id=user_id,
+            current_ltp=current_ltp,
+            last_sync_at=sync_status.get("last_sync_at"),
+        )
 
         if status_up == "OPEN":
             open_trades.append(normalized)
@@ -817,6 +780,7 @@ def get_user_trades_api(session_token: str, sync: bool = False):
             "closed_count": len(trade_history),
             "total_realized_pnl": round(total_realized_pnl, 2),
             "total_unrealized_pnl": round(total_unrealized_pnl, 2),
+            "total_gross_pnl": round(total_realized_pnl + total_unrealized_pnl, 2),
         },
         "sync_status": sync_status,
     }
@@ -1165,12 +1129,61 @@ def admin_strategy_trades(
             .order("created_at", desc=True)
         )
         res = query.range(offset, offset + limit - 1).execute()
+        import data_fetcher, broker_sync
+        from main import running_bots, bot_lock
+        health = data_fetcher.get_market_data_health()
+        sync_info = broker_sync.get_user_sync_status(user_id)
+        with bot_lock:
+            bot_entry = running_bots.get(user_id)
+            bot_active_trade = bot_entry.get("active_trade") if bot_entry else None
+            bot_is_running = bot_entry is not None
+
+        enriched = []
+        for raw in (res.data or []):
+            t_idx = str(raw.get("index_name") or "NIFTY").upper()
+            idx_health = health.get(t_idx, {})
+            status_up = str(raw.get("status") or "OPEN").upper()
+            t_uuid = str(raw.get("bot_trade_uuid") or raw.get("id") or "")
+            entry_oid = str(raw.get("entry_order_id") or raw.get("broker_order_id") or "")
+            is_monitored = (
+                status_up == "OPEN"
+                and bot_is_running
+                and bot_active_trade is not None
+                and (
+                    str(bot_active_trade.get("bot_trade_uuid") or "") == t_uuid
+                    or str(bot_active_trade.get("buy_order_id") or "") == entry_oid
+                )
+            )
+            mon_str = "ACTIVE" if is_monitored else ("CLOSED" if status_up == "CLOSED" else "IDLE")
+            current_ltp = None
+            rem_raw = raw.get("remaining_bot_qty") if raw.get("remaining_bot_qty") is not None else raw.get("remaining_qty")
+            rem_q = int(rem_raw) if rem_raw is not None else (0 if status_up == "CLOSED" else int(raw.get("executed_entry_qty") or raw.get("qty") or 0))
+            if status_up == "OPEN" and rem_q > 0 and is_account_approved(user_id):
+                sym_id = raw.get("sym_id") or broker_sync._resolve_sym_id(raw.get("symbol"), None)
+                if sym_id:
+                    try:
+                        ltp_val = data_fetcher.get_ltp(user_id, "NFO", raw.get("symbol", ""), str(sym_id))
+                        if ltp_val is not None:
+                            current_ltp = float(ltp_val)
+                    except Exception:
+                        pass
+            enriched.append(
+                broker_sync.normalize_trade_for_display(
+                    raw,
+                    user_id=user_id,
+                    current_ltp=current_ltp,
+                    monitoring_status=mon_str,
+                    last_index_ltp_update=idx_health.get("last_success_age"),
+                    last_sync_at=sync_info.get("last_sync_at"),
+                )
+            )
+
         return {
             "user_id": user_id,
-            "total":   len(res.data),
+            "total":   len(enriched),
             "offset":  offset,
             "limit":   limit,
-            "trades":  res.data,
+            "trades":  enriched,
         }
     except Exception as e:
         logging.error(f"[ADMIN] strategy-trades fetch failed for {user_id}: {e}")
@@ -1206,12 +1219,61 @@ def admin_broker_trades(
             query = query.eq("status", status.upper())
 
         res = query.range(offset, offset + limit - 1).execute()
+        import data_fetcher, broker_sync
+        from main import running_bots, bot_lock
+        health = data_fetcher.get_market_data_health()
+        sync_info = broker_sync.get_user_sync_status(user_id)
+        with bot_lock:
+            bot_entry = running_bots.get(user_id)
+            bot_active_trade = bot_entry.get("active_trade") if bot_entry else None
+            bot_is_running = bot_entry is not None
+
+        enriched = []
+        for raw in (res.data or []):
+            t_idx = str(raw.get("index_name") or "NIFTY").upper()
+            idx_health = health.get(t_idx, {})
+            status_up = str(raw.get("status") or "OPEN").upper()
+            t_uuid = str(raw.get("bot_trade_uuid") or raw.get("id") or "")
+            entry_oid = str(raw.get("entry_order_id") or raw.get("broker_order_id") or "")
+            is_monitored = (
+                status_up == "OPEN"
+                and bot_is_running
+                and bot_active_trade is not None
+                and (
+                    str(bot_active_trade.get("bot_trade_uuid") or "") == t_uuid
+                    or str(bot_active_trade.get("buy_order_id") or "") == entry_oid
+                )
+            )
+            mon_str = "ACTIVE" if is_monitored else ("CLOSED" if status_up == "CLOSED" else "IDLE")
+            current_ltp = None
+            rem_raw = raw.get("remaining_bot_qty") if raw.get("remaining_bot_qty") is not None else raw.get("remaining_qty")
+            rem_q = int(rem_raw) if rem_raw is not None else (0 if status_up == "CLOSED" else int(raw.get("executed_entry_qty") or raw.get("qty") or 0))
+            if status_up == "OPEN" and rem_q > 0 and is_account_approved(user_id):
+                sym_id = raw.get("sym_id") or broker_sync._resolve_sym_id(raw.get("symbol"), None)
+                if sym_id:
+                    try:
+                        ltp_val = data_fetcher.get_ltp(user_id, "NFO", raw.get("symbol", ""), str(sym_id))
+                        if ltp_val is not None:
+                            current_ltp = float(ltp_val)
+                    except Exception:
+                        pass
+            enriched.append(
+                broker_sync.normalize_trade_for_display(
+                    raw,
+                    user_id=user_id,
+                    current_ltp=current_ltp,
+                    monitoring_status=mon_str,
+                    last_index_ltp_update=idx_health.get("last_success_age"),
+                    last_sync_at=sync_info.get("last_sync_at"),
+                )
+            )
+
         return {
             "user_id": user_id,
-            "total":   len(res.data),
+            "total":   len(enriched),
             "offset":  offset,
             "limit":   limit,
-            "trades":  res.data,
+            "trades":  enriched,
         }
     except Exception as e:
         logging.error(f"[ADMIN] broker-trades fetch failed for {user_id}: {e}")
