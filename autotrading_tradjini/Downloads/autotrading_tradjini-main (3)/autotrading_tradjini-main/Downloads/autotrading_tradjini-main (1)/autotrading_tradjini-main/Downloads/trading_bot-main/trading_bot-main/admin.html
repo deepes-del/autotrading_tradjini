@@ -129,7 +129,6 @@
           <option value="strategy_two">Strategy 2</option>
         </select>
         <button class="btn btn-danger" onclick="exitAllTrades()">🛑 EXIT ALL TRADES</button>
-        <button class="btn btn-warn" onclick="clearAllTrades()">🧹 Reset Trades &amp; P&amp;L</button>
         <button class="btn btn-ghost" onclick="fetchUsers()"><span id="refresh-icon">↻</span> Refresh</button>
       </div>
     </div>
@@ -386,18 +385,6 @@ async function exitAllTrades() {
     if (activeDetailUser && activeTab === 'broker') loadBrokerTrades(activeDetailUser);
   } catch {
     box.innerHTML = '<span style="color:#ef4444">❌ Request failed while executing EXIT ALL TRADES.</span>';
-  }
-}
-
-async function clearAllTrades() {
-  if (!confirm('⚠️ Reset all existing open/closed trades and P&L?\n\nThis removes all old trades from the database so P&L and open positions start fresh from now.')) return;
-  const d = await postAdmin('/admin/clear-all-trades', {});
-  if (d.ok) {
-    showToast('✅ All old trades and P&L cleared', '#10b981');
-    fetchUsers();
-    if (activeDetailUser && activeTab === 'broker') loadBrokerTrades(activeDetailUser);
-  } else {
-    showToast(`❌ ${d.error || 'Failed to clear trades'}`, '#ef4444');
   }
 }
 

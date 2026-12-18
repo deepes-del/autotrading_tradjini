@@ -707,7 +707,154 @@ def _reconcile_single_trade(
         )
         return {"id": trade_db_id, "status": "CLOSED", "exit_reason": exit_reason, "remaining_qty": 0}
 
-    # 5. Open / Partial Bot Exit Update (no AMBIGUOUS blocking state)
+    # 5. Manual Exit / Prior-Day Close Sync when broker_open_qty < remaining_qty
+    #    (Never leave closed/manual-exited/prior-day trades stuck OPEN in DB.)
+    baseline_net_qty = trade.get("baseline_net_qty")
+    bot_signed_delta = remaining_qty if entry_side == "BUY" else -remaining_qty
+    baseline_verified = (
+        baseline_net_qty is not None
+        and net_qty == (_safe_int(baseline_net_qty, 0) + bot_signed_delta)
+    )
+    if broker_open_qty < remaining_qty and not baseline_verified:
+        # Look for matching opposing-side fills/orders on Tradejini (manual exit from Tradejini app/web)
+        manual_fills: list[dict] = []
+        manual_orders: list[dict] = []
+        manual_oids: list[str] = []
+        manual_tids: list[str] = []
+        for tr in trades:
+            if not _row_matches_instrument(tr, symbol, sym_id):
+                continue
+            if _order_side(tr) != exit_side:
+                continue
+            oid = str(tr.get("orderId") or tr.get("orderid") or "")
+            tid = str(tr.get("tradeId") or tr.get("fillId") or tr.get("id") or "")
+            if oid == entry_order_id or (oid and oid in used_order_ids) or (tid and tid in used_trade_ids):
+                continue
+            tr_ts = _parse_ts(tr.get("exchTime") or tr.get("time") or tr.get("timestamp"))
+            if entry_ts and tr_ts and tr_ts < entry_ts:
+                continue
+            manual_fills.append(tr)
+            if oid and oid not in manual_oids:
+                manual_oids.append(oid)
+            if tid and tid not in manual_tids:
+                manual_tids.append(tid)
+
+        for o in orders:
+            if not _row_matches_instrument(o, symbol, sym_id):
+                continue
+            if _order_side(o) != exit_side:
+                continue
+            oid = str(o.get("orderId") or o.get("orderid") or "")
+            if oid == entry_order_id or (oid and oid in used_order_ids):
+                continue
+            st = _order_status(o)
+            fq = _safe_int(o.get("fillQty") or o.get("filledQty"), 0)
+            if st not in ("complete", "completed", "executed") and fq <= 0:
+                continue
+            o_ts = _parse_ts(o.get("exchTime") or o.get("orderTime") or o.get("time"))
+            if entry_ts and o_ts and o_ts < entry_ts:
+                continue
+            manual_orders.append(o)
+            if oid and oid not in manual_oids:
+                manual_oids.append(oid)
+
+        # Check if trade is from a prior IST day (stale open row after day rollover)
+        is_prior_day = False
+        try:
+            import pytz
+            ist_tz = pytz.timezone("Asia/Kolkata")
+            created_dt = _parse_ts(trade.get("entry_execution_time") or trade.get("created_at"))
+            if created_dt is not None:
+                is_prior_day = created_dt.astimezone(ist_tz).date() < datetime.datetime.now(ist_tz).date()
+        except Exception:
+            is_prior_day = False
+
+        if broker_open_qty == 0 and (manual_fills or manual_orders or is_prior_day):
+            m_qty = 0
+            m_val = 0.0
+            m_latest_ts = latest_exit_ts
+            for tr in manual_fills:
+                q = _safe_int(tr.get("qty") or tr.get("fillQty"), 0)
+                p = _safe_float(tr.get("price") or tr.get("fillPrice"), 0.0) or 0.0
+                ts_v = _parse_ts(tr.get("exchTime") or tr.get("time") or tr.get("timestamp"))
+                if q > 0 and p > 0:
+                    m_qty += q
+                    m_val += q * p
+                if ts_v and (m_latest_ts is None or ts_v > m_latest_ts):
+                    m_latest_ts = ts_v
+            if m_qty == 0:
+                for o in manual_orders:
+                    q = _safe_int(o.get("fillQty") or o.get("filledQty") or o.get("qty"), 0)
+                    p = _safe_float(o.get("avgPrice") or o.get("fillPrice") or o.get("price"), 0.0) or 0.0
+                    ts_v = _parse_ts(o.get("exchTime") or o.get("orderTime") or o.get("time"))
+                    if q > 0 and p > 0:
+                        m_qty += q
+                        m_val += q * p
+                    if ts_v and (m_latest_ts is None or ts_v > m_latest_ts):
+                        m_latest_ts = ts_v
+
+            m_avg_px = round(m_val / m_qty, 2) if m_qty > 0 else (avg_exit_price or pos_ltp)
+            m_exit_qty = executed_entry_qty if executed_entry_qty > 0 else m_qty
+            m_reason = "MANUAL_EXIT" if (manual_fills or manual_orders) else "DAY_END_CLOSED"
+            m_pnl = (
+                _compute_pnl(trading_mode, entry_side, avg_entry_price, m_avg_px, m_exit_qty)
+                if (m_avg_px is not None and avg_entry_price > 0 and m_exit_qty > 0)
+                else realized_pnl
+            )
+            m_closed_iso = m_latest_ts.isoformat() if m_latest_ts else now_iso
+            m_entry_iso = (
+                first_entry_ts.isoformat()
+                if first_entry_ts is not None
+                else (trade.get("entry_execution_time") or trade.get("entry_order_timestamp") or trade.get("entry_timestamp") or trade.get("created_at"))
+            )
+            all_exit_oids = list(exit_order_ids_seen)
+            for oid in manual_oids:
+                if oid not in all_exit_oids:
+                    all_exit_oids.append(oid)
+            all_tids = list(exit_trade_ids_seen or entry_trade_ids)
+            for tid in manual_tids:
+                if tid not in all_tids:
+                    all_tids.append(tid)
+
+            m_payload = {
+                "status": "CLOSED",
+                "reconciliation_status": "CLOSED",
+                "pnl_verification_status": "VERIFIED" if (m_avg_px is not None and avg_entry_price > 0) else "UNVERIFIED",
+                "sym_id": sym_id,
+                "executed_entry_qty": executed_entry_qty,
+                "entry_filled_qty": executed_entry_qty,
+                "executed_exit_qty": m_exit_qty,
+                "exit_filled_qty": m_exit_qty,
+                "remaining_qty": 0,
+                "remaining_bot_qty": 0,
+                "executed_price": round(avg_entry_price, 2),
+                "exit_price": round(m_avg_px, 2) if m_avg_px is not None else None,
+                "realized_pnl": m_pnl,
+                "unrealized_pnl": 0.0,
+                "total_gross_pnl": m_pnl,
+                "exit_reason": m_reason,
+                "entry_execution_time": m_entry_iso,
+                "exit_execution_time": m_closed_iso,
+                "exit_order_timestamp": m_closed_iso,
+                "closed_at": m_closed_iso,
+                "last_synced_at": now_iso,
+                "exit_order_id": all_exit_oids[-1] if all_exit_oids else None,
+                "exit_order_ids": all_exit_oids,
+                "broker_trade_ids": all_tids,
+            }
+            safe_write_row(
+                "broker_trades",
+                lambda p: supabase.table("broker_trades").update(p).eq("id", trade_db_id).eq("user_id", user_id).execute(),
+                m_payload,
+            )
+            _update_running_bot_active_trade(user_id, trade, None)
+            _emit_user_log(
+                user_id,
+                f"👤 Trade synced CLOSED ({m_reason}): {symbol} | Exited Qty: {m_exit_qty} | Realized P&L: ₹{m_pnl:.2f}",
+            )
+            return {"id": trade_db_id, "status": "CLOSED", "exit_reason": m_reason, "remaining_qty": 0}
+
+    # 6. Open / Partial Bot Exit Update
     reconcile_status = "VERIFIED"
     partial_changed = executed_exit_qty > prev_exit_qty
     pnl_ver_status = "VERIFIED" if avg_entry_price > 0 and executed_entry_qty > 0 else "UNVERIFIED"

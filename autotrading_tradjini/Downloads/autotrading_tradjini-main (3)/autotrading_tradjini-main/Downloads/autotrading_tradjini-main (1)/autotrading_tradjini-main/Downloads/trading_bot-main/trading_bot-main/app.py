@@ -1203,36 +1203,6 @@ def admin_exit_all_trades(req: AdminExitAllReq):
     }
 
 
-@app.post("/admin/clear-all-trades")
-def admin_clear_all_trades(req: AdminExitAllReq):
-    """
-    Remove all existing broker_trades and strategy_trades so open trades
-    and P&L start fresh from now. Does not stop or restart any client bot.
-    """
-    from supabase_client import supabase_retry
-    from main import running_bots, bot_lock
-
-    admin_id = validate_app_session(req.admin_token)
-    if not admin_id or not admin_id.startswith("admin:"):
-        return {"error": "Unauthorized"}
-
-    try:
-        supabase_retry(lambda: supabase.table("broker_trades").delete().neq("user_id", "__none__").execute())
-    except Exception as exc:
-        return {"error": f"Failed clearing broker_trades: {exc}"}
-
-    try:
-        supabase_retry(lambda: supabase.table("strategy_trades").delete().neq("user_id", "__none__").execute())
-    except Exception:
-        pass
-
-    with bot_lock:
-        for b in running_bots.values():
-            b["active_trade"] = None
-
-    return {"ok": True, "status": "All existing open/closed trades and P&L cleared."}
-
-
 # ── Admin: Disapprove / Block user ────────────────────────────
 
 @app.post("/admin/disapprove-user")
