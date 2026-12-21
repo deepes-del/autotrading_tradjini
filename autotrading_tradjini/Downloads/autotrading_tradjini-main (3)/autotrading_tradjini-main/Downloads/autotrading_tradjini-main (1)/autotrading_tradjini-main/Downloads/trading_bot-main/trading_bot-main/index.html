@@ -761,6 +761,10 @@
       <div class="form-group">
         <label>Strategy Selection</label>
         <div class="strategy-grid">
+          <div class="strategy-card" id="card-strategy_one" onclick="selectStrategy('strategy_one')">
+            <span class="strat-name">Strategy 1</span>
+            <span class="active-indicator">● SELECTED</span>
+          </div>
           <div class="strategy-card active" id="card-strategy_two" onclick="selectStrategy('strategy_two')">
             <span class="strat-name">Strategy 2</span>
             <span class="active-indicator">● SELECTED</span>
@@ -1218,7 +1222,7 @@
     }
 
     function selectStrategy(val, shouldSave = true) {
-      const allowed = ['strategy_two', 'strategy_three', 'strategy_two_and_three'];
+      const allowed = ['strategy_one', 'strategy_two', 'strategy_three', 'strategy_two_and_three'];
       const norm = allowed.includes(val) ? val : 'strategy_two';
       document.getElementById('selected-strategy').value = norm;
 
