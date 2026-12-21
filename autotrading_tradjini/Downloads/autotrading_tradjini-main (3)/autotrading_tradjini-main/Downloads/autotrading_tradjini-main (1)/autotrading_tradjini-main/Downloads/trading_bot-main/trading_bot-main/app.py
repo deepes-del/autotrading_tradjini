@@ -464,7 +464,7 @@ def bot_status(session_token: str):
 
 @app.post("/start-bot")
 def start_bot_api(config: BotConfig):
-    from main import start_bot, parse_risk_reward_ratio, normalize_sl_protection_mode
+    from main import start_bot, parse_risk_reward_ratio, normalize_sl_protection_mode, normalize_strategy_selection
     import broker_sync
     import order_manager
 
@@ -514,7 +514,7 @@ def start_bot_api(config: BotConfig):
 
     user_config = {
         "user_id": user_id,
-        "strategy": config.strategy,
+        "strategy": normalize_strategy_selection(config.strategy),
         "mode": config.mode,
         "trading_mode": trading_mode,
         "risk_reward_ratio": rr_label,
@@ -614,7 +614,7 @@ def save_bot_config(config: BotConfig):
         return {"error": "Invalid session"}
 
     try:
-        from main import parse_risk_reward_ratio, normalize_sl_protection_mode
+        from main import parse_risk_reward_ratio, normalize_sl_protection_mode, normalize_strategy_selection
         import order_manager
         trading_mode = (
             set_user_trading_mode(user_id, config.trading_mode)
@@ -627,7 +627,7 @@ def save_bot_config(config: BotConfig):
         data = {
             "user_id": user_id,
             "index_name": config.index,
-            "strategy_name": config.strategy,
+            "strategy_name": normalize_strategy_selection(config.strategy),
             "mode": config.mode,
             "trading_mode": trading_mode,
             "risk_reward_ratio": rr_label,
@@ -923,13 +923,10 @@ def admin_dashboard(admin_token: str, strategy: str | None = None):
                 u["active_index"] = cfg.get("index")
 
             effective_strategy = u.get("active_strategy") or configured_strategy or ""
-            if effective_strategy.lower() == "strategy_three":
-                effective_strategy = ""
-                u["active_strategy"] = ""
-                u["configured_strategy"] = ""
             u["strategy"] = effective_strategy
+            u["configured_strategy_mode"] = configured_strategy or effective_strategy
 
-            # Attach all open positions for this client
+            # Attach all open positions for this client (including actual originating strategy_name)
             user_open = open_trades_map.get(u_id, [])
             open_trades_list = []
             for raw_t, rem_q in user_open:
@@ -939,6 +936,7 @@ def admin_dashboard(admin_token: str, strategy: str | None = None):
                     "trade_id": raw_t.get("id"),
                     "bot_trade_uuid": raw_t.get("bot_trade_uuid") or raw_t.get("id"),
                     "symbol": raw_t.get("symbol"),
+                    "strategy_name": raw_t.get("strategy_name") or effective_strategy,
                     "index_name": idx_name,
                     "trading_mode": raw_t.get("trading_mode") or u.get("active_trading_mode") or u["trading_mode"],
                     "entry_side": raw_t.get("entry_order_side") or raw_t.get("side") or "BUY",
@@ -962,8 +960,16 @@ def admin_dashboard(admin_token: str, strategy: str | None = None):
                 u["open_trades"] = []
                 u["open_trade"] = None
 
-            if strat_filter and effective_strategy.lower() != strat_filter:
-                continue
+            if strat_filter:
+                from main import get_enabled_strategies
+                enabled_for_user = [s.lower() for s in get_enabled_strategies(effective_strategy)] if effective_strategy else []
+                open_strats = [str(ot.get("strategy_name") or "").lower() for ot in open_trades_list]
+                if (
+                    effective_strategy.lower() != strat_filter
+                    and strat_filter not in enabled_for_user
+                    and strat_filter not in open_strats
+                ):
+                    continue
 
             results.append(u)
 

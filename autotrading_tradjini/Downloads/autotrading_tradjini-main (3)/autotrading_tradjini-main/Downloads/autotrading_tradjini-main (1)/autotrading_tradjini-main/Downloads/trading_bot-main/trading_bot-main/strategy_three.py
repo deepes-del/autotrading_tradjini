@@ -1,35 +1,471 @@
 """
-strategy_three.py — Independent strategy module for Strategy Three (EMA21 rejection/recovery).
+strategy_three.py — 9:15 First Candle Breakout + 10:00 AM Direction + Pine Script Candlestick Patterns.
+
+Pine Script Pattern Definitions (exact):
+  - Bullish Hammer:
+      close > open and lowerWick >= max(body, mintick) * 2 and upperWick <= max(body, mintick)
+  - Bullish Engulfing:
+      close > open and prev_close < prev_open and open <= prev_close and close >= prev_open
+  - Bullish Harami:
+      close > open and prev_close < prev_open and currentBodyHigh <= prevBodyHigh and currentBodyLow >= prevBodyLow
+  - Bearish Shooting Star:
+      close < open and upperWick >= max(body, mintick) * 2 and lowerWick <= max(body, mintick)
+  - Bearish Engulfing:
+      close < open and prev_close > prev_open and open >= prev_close and close <= prev_open
+  - Bearish Harami:
+      close < open and prev_close > prev_open and currentBodyHigh <= prevBodyHigh and currentBodyLow >= prevBodyLow
+
+Execution & Risk Overrides:
+  - Entry trigger: Do NOT enter at pattern candle close.
+      * CALL (direction == 1): monitor only the immediately following 5m candle; enter when live_ltp > pattern_high.
+      * PUT (direction == -1): monitor only the immediately following 5m candle; enter when live_ltp < pattern_low.
+      * Expire setup if breakout does not occur within the immediately following 5m candle.
+  - Stop Loss: 1-point buffer ONLY (no 3-point buffer):
+      * CALL SL = pattern_low - 1.0
+      * PUT  SL = pattern_high + 1.0
+      * Global max SL validation: risk <= 20.0 points.
+  - Target: Index RR (1:1, 1:2, 1:3) using Entry Index Price and Final SL.
 """
+import datetime
+import logging
 import pandas as pd
 
-def check_setup_ce(setup_low: float, setup_close: float, setup_ema: float) -> bool:
-    """
-    CE Setup Candle: low < EMA21 AND close > EMA21
-    """
-    return setup_low < setup_ema and setup_close > setup_ema
+MINTICK = 0.05
+STRATEGY_THREE_SL_BUFFER = 1.0
+STRATEGY_THREE_MAX_SL_POINTS = 20.0
 
-def check_setup_pe(setup_high: float, setup_close: float, setup_ema: float) -> bool:
-    """
-    PE Setup Candle: high > EMA21 AND close < EMA21
-    """
-    return setup_high > setup_ema and setup_close < setup_ema
 
-def calculate_ema21(df: pd.DataFrame) -> pd.Series:
-    """
-    Calculate EMA21 on close prices.
-    """
-    return df['close'].ewm(span=51, adjust=False).mean()
+# ── Exact Pine Script Candlestick Pattern Detectors ───────────
 
-def check_confirmation_ce(open_price: float, low_price: float, ema: float) -> bool:
-    """
-    CE Confirmation Candle: open > EMA21 AND low > EMA21
-    """
-    return open_price > ema and low_price > ema
+def detect_bullish_hammer(
+    open_p: float,
+    high_p: float,
+    low_p: float,
+    close_p: float,
+    mintick: float = MINTICK,
+) -> bool:
+    if close_p <= open_p:
+        return False
+    body = abs(close_p - open_p)
+    upper_wick = high_p - max(open_p, close_p)
+    lower_wick = min(open_p, close_p) - low_p
+    ref_body = max(body, mintick)
+    return (lower_wick >= ref_body * 2.0) and (upper_wick <= ref_body)
 
-def check_confirmation_pe(open_price: float, high_price: float, ema: float) -> bool:
-    """
-    PE Confirmation Candle: open < EMA21 AND high < EMA21
-    """
-    return open_price < ema and high_price < ema
 
+def detect_bullish_engulfing(
+    open_p: float,
+    close_p: float,
+    prev_open: float,
+    prev_close: float,
+) -> bool:
+    return (
+        close_p > open_p
+        and prev_close < prev_open
+        and open_p <= prev_close
+        and close_p >= prev_open
+    )
+
+
+def detect_bullish_harami(
+    open_p: float,
+    close_p: float,
+    prev_open: float,
+    prev_close: float,
+) -> bool:
+    prev_body_high = max(prev_open, prev_close)
+    prev_body_low = min(prev_open, prev_close)
+    curr_body_high = max(open_p, close_p)
+    curr_body_low = min(open_p, close_p)
+    return (
+        close_p > open_p
+        and prev_close < prev_open
+        and curr_body_high <= prev_body_high
+        and curr_body_low >= prev_body_low
+    )
+
+
+def detect_bearish_shooting_star(
+    open_p: float,
+    high_p: float,
+    low_p: float,
+    close_p: float,
+    mintick: float = MINTICK,
+) -> bool:
+    if close_p >= open_p:
+        return False
+    body = abs(close_p - open_p)
+    upper_wick = high_p - max(open_p, close_p)
+    lower_wick = min(open_p, close_p) - low_p
+    ref_body = max(body, mintick)
+    return (upper_wick >= ref_body * 2.0) and (lower_wick <= ref_body)
+
+
+def detect_bearish_engulfing(
+    open_p: float,
+    close_p: float,
+    prev_open: float,
+    prev_close: float,
+) -> bool:
+    return (
+        close_p < open_p
+        and prev_close > prev_open
+        and open_p >= prev_close
+        and close_p <= prev_open
+    )
+
+
+def detect_bearish_harami(
+    open_p: float,
+    close_p: float,
+    prev_open: float,
+    prev_close: float,
+) -> bool:
+    prev_body_high = max(prev_open, prev_close)
+    prev_body_low = min(prev_open, prev_close)
+    curr_body_high = max(open_p, close_p)
+    curr_body_low = min(open_p, close_p)
+    return (
+        close_p < open_p
+        and prev_close > prev_open
+        and curr_body_high <= prev_body_high
+        and curr_body_low >= prev_body_low
+    )
+
+
+def detect_patterns(
+    curr: dict,
+    prev: dict,
+    direction: int,
+    mintick: float = MINTICK,
+) -> list[str]:
+    """
+    Detect matching candlestick patterns on completed candle `curr` vs `prev`
+    for confirmed `direction` (1 = Bullish/CALL, -1 = Bearish/PUT).
+    """
+    o = float(curr["open"])
+    h = float(curr["high"])
+    l = float(curr["low"])
+    c = float(curr["close"])
+    po = float(prev["open"])
+    pc = float(prev["close"])
+
+    matched: list[str] = []
+    if direction == 1:
+        if detect_bullish_hammer(o, h, l, c, mintick=mintick):
+            matched.append("Bullish Hammer")
+        if detect_bullish_engulfing(o, c, po, pc):
+            matched.append("Bullish Engulfing")
+        if detect_bullish_harami(o, c, po, pc):
+            matched.append("Bullish Harami")
+    elif direction == -1:
+        if detect_bearish_shooting_star(o, h, l, c, mintick=mintick):
+            matched.append("Bearish Shooting Star")
+        if detect_bearish_engulfing(o, c, po, pc):
+            matched.append("Bearish Engulfing")
+        if detect_bearish_harami(o, c, po, pc):
+            matched.append("Bearish Harami")
+    return matched
+
+
+# ── SL & Target Calculation (1-Point Buffer, Max 20pt Risk, RR) ──
+
+def calculate_strategy_three_sl_and_target(
+    signal_direction: str,
+    entry_index_price: float,
+    pattern_high: float,
+    pattern_low: float,
+    risk_reward_ratio: str = "1:2",
+    max_sl_points: float = STRATEGY_THREE_MAX_SL_POINTS,
+) -> tuple[float | None, float | None, float | None, float | None, str | None]:
+    """
+    Compute Strategy 3 SL (with 1-point buffer ONLY) and RR target.
+    Returns (index_sl, index_target, risk_points, target_distance, error_reason).
+    """
+    sig_up = str(signal_direction or "").upper()
+    rr_str = str(risk_reward_ratio or "1:2").strip()
+    rr_mult = 1.0 if rr_str == "1:1" else (3.0 if rr_str == "1:3" else 2.0)
+
+    entry = float(entry_index_price)
+    if sig_up == "CE":
+        final_sl = round(float(pattern_low) - STRATEGY_THREE_SL_BUFFER, 2)
+        risk = round(entry - final_sl, 2)
+        if risk <= 0:
+            return None, None, None, None, f"Invalid CALL risk ({risk:.2f} <= 0)"
+        if risk > max_sl_points:
+            return None, None, risk, None, f"CALL SL risk {risk:.2f} exceeds max {max_sl_points:.2f} points"
+        target_dist = round(risk * rr_mult, 2)
+        final_target = round(entry + target_dist, 2)
+        return final_sl, final_target, risk, target_dist, None
+
+    final_sl = round(float(pattern_high) + STRATEGY_THREE_SL_BUFFER, 2)
+    risk = round(final_sl - entry, 2)
+    if risk <= 0:
+        return None, None, None, None, f"Invalid PUT risk ({risk:.2f} <= 0)"
+    if risk > max_sl_points:
+        return None, None, risk, None, f"PUT SL risk {risk:.2f} exceeds max {max_sl_points:.2f} points"
+    target_dist = round(risk * rr_mult, 2)
+    final_target = round(entry - target_dist, 2)
+    return final_sl, final_target, risk, target_dist, None
+
+
+# ── State Machine Helpers ─────────────────────────────────────
+
+def make_empty_state() -> dict:
+    return {
+        "trade_date": None,
+        "first_open": None,
+        "first_high": None,
+        "first_low": None,
+        "first_close": None,
+        "first_ts": None,
+        "direction": 0,           # 1 = CALL (Bullish), -1 = PUT (Bearish), 0 = None
+        "direction_bar_ts": None,
+        "last_evaluated_ts": None,
+        "last_pattern_ts": None,
+        "active_setup": None,     # dict when waiting for next-candle breakout
+    }
+
+
+def _to_ist_dt(ts_val) -> datetime.datetime | None:
+    if ts_val is None:
+        return None
+    if hasattr(ts_val, "to_pydatetime"):
+        return ts_val.to_pydatetime()
+    if isinstance(ts_val, datetime.datetime):
+        return ts_val
+    return None
+
+
+def reset_if_new_day(state: dict, current_date: datetime.date) -> bool:
+    if state.get("trade_date") != current_date:
+        fresh = make_empty_state()
+        fresh["trade_date"] = current_date
+        state.clear()
+        state.update(fresh)
+        return True
+    return False
+
+
+def process_completed_candles(
+    index_name: str,
+    state: dict,
+    df: pd.DataFrame,
+    now_ist: datetime.datetime | None = None,
+    log_fn=None,
+) -> None:
+    """
+    Evaluate completed 5m IST candles in `df` for `index_name`:
+      1. Reset state on new trading day.
+      2. Capture 9:15 AM candle (fixed for the day).
+      3. Confirm direction on 10:00 AM candle (low > first_high -> +1; high < first_low -> -1; else 0).
+      4. After 10:00 AM confirmation, expire any prior-candle setup if its follow-up 5m candle ended,
+         then check the latest completed candle for a matching Pine Script pattern.
+    """
+    if df is None or df.empty:
+        return
+
+    log_cb = log_fn or (lambda msg: logging.info(f"[STRATEGY THREE][{index_name}] {msg}"))
+
+    latest_row = df.iloc[-1]
+    latest_ts = _to_ist_dt(latest_row["timestamp_ist"] if "timestamp_ist" in df.columns else df.index[-1])
+    if latest_ts is None:
+        return
+
+    trade_date = latest_ts.date()
+    if reset_if_new_day(state, trade_date):
+        log_cb(f"Daily reference reset for {trade_date}.")
+
+    # Filter today's completed 5m candles
+    today_rows: list[dict] = []
+    for idx_i in range(len(df)):
+        r = df.iloc[idx_i]
+        ts = _to_ist_dt(r["timestamp_ist"] if "timestamp_ist" in df.columns else df.index[idx_i])
+        if ts is None or ts.date() != trade_date:
+            continue
+        today_rows.append({
+            "ts": ts,
+            "open": float(r["open"]),
+            "high": float(r["high"]),
+            "low": float(r["low"]),
+            "close": float(r["close"]),
+        })
+
+    if not today_rows:
+        return
+
+    # 1. Capture 9:15 AM reference candle (keep fixed throughout the day)
+    if state["first_high"] is None:
+        for c in today_rows:
+            if c["ts"].hour == 9 and c["ts"].minute == 15:
+                state["first_open"] = c["open"]
+                state["first_high"] = c["high"]
+                state["first_low"] = c["low"]
+                state["first_close"] = c["close"]
+                state["first_ts"] = c["ts"]
+                log_cb(
+                    f"9:15 reference candle captured ({c['ts'].strftime('%H:%M')}): "
+                    f"High={c['high']:.2f}, Low={c['low']:.2f}, Open={c['open']:.2f}, Close={c['close']:.2f}"
+                )
+                break
+
+    # 2. Confirm 10:00 AM direction once 10:00 candle has closed
+    if state["first_high"] is not None and state["direction_bar_ts"] is None:
+        for c in today_rows:
+            if c["ts"].hour == 10 and c["ts"].minute == 0:
+                if c["low"] > state["first_high"]:
+                    state["direction"] = 1
+                    dir_label = "BULLISH (CALL)"
+                elif c["high"] < state["first_low"]:
+                    state["direction"] = -1
+                    dir_label = "BEARISH (PUT)"
+                else:
+                    state["direction"] = 0
+                    dir_label = "NEUTRAL (NO DIRECTION)"
+                state["direction_bar_ts"] = c["ts"]
+                log_cb(
+                    f"10:00 direction confirmation ({c['ts'].strftime('%H:%M')}): "
+                    f"10AM Low={c['low']:.2f}, High={c['high']:.2f} vs 9:15 High={state['first_high']:.2f}, "
+                    f"Low={state['first_low']:.2f} -> {dir_label}"
+                )
+                break
+
+    # 3. Expire active setup if the immediately following 5m candle has already closed
+    setup = state.get("active_setup")
+    if setup is not None:
+        pat_ts = setup["pattern_ts"]
+        next_candle_ts = pat_ts + datetime.timedelta(minutes=5)
+        # If a candle strictly newer than pat_ts has closed, OR wall-clock passed pattern_ts + 10m
+        wall_expired = False
+        if now_ist is not None:
+            pat_naive = pat_ts.replace(tzinfo=None)
+            now_naive = now_ist.replace(tzinfo=None)
+            wall_expired = (now_naive >= pat_naive + datetime.timedelta(minutes=10))
+        if latest_ts > pat_ts or wall_expired:
+            if latest_ts >= next_candle_ts or wall_expired:
+                log_cb(
+                    f"Setup expired without breakout on follow-up candle "
+                    f"(pattern={setup['pattern_name']} @ {pat_ts.strftime('%H:%M')})."
+                )
+                state["active_setup"] = None
+
+    # 4. Only detect patterns AFTER 10:00 AM confirmation and direction != 0
+    if state["direction"] == 0 or state["direction_bar_ts"] is None:
+        state["last_evaluated_ts"] = latest_ts
+        return
+
+    if latest_ts <= state["direction_bar_ts"]:
+        state["last_evaluated_ts"] = latest_ts
+        return
+
+    # Evaluate only once per completed candle
+    if state.get("last_evaluated_ts") == latest_ts:
+        return
+    state["last_evaluated_ts"] = latest_ts
+
+    # Prevent duplicate pattern setup on the same candle
+    if state.get("last_pattern_ts") == latest_ts:
+        return
+
+    if len(today_rows) < 2:
+        return
+
+    curr_c = today_rows[-1]
+    prev_c = today_rows[-2]
+    matched = detect_patterns(curr_c, prev_c, state["direction"])
+    if not matched:
+        return
+
+    sig_dir = "CE" if state["direction"] == 1 else "PE"
+    trigger_level = curr_c["high"] if sig_dir == "CE" else curr_c["low"]
+    sl_level = round(curr_c["low"] - STRATEGY_THREE_SL_BUFFER, 2) if sig_dir == "CE" else round(curr_c["high"] + STRATEGY_THREE_SL_BUFFER, 2)
+
+    state["last_pattern_ts"] = latest_ts
+    state["active_setup"] = {
+        "index_name": index_name,
+        "signal_direction": sig_dir,
+        "direction": state["direction"],
+        "pattern_name": ", ".join(matched),
+        "pattern_ts": latest_ts,
+        "pattern_open": curr_c["open"],
+        "pattern_high": curr_c["high"],
+        "pattern_low": curr_c["low"],
+        "pattern_close": curr_c["close"],
+        "trigger_level": trigger_level,
+        "sl_level": sl_level,
+        "next_candle_ts": latest_ts + datetime.timedelta(minutes=5),
+        "expires_at_ts": latest_ts + datetime.timedelta(minutes=10),
+    }
+    log_cb(
+        f"Pattern detected: {state['active_setup']['pattern_name']} ({sig_dir}) @ {latest_ts.strftime('%H:%M')} | "
+        f"High={curr_c['high']:.2f}, Low={curr_c['low']:.2f}, SL={sl_level:.2f} | "
+        f"Monitoring next-candle breakout {'above' if sig_dir == 'CE' else 'below'} {trigger_level:.2f}"
+    )
+
+
+def check_next_candle_breakout(
+    index_name: str,
+    state: dict,
+    live_ltp: float | None,
+    now_ist: datetime.datetime | None = None,
+    log_fn=None,
+) -> dict | None:
+    """
+    Check whether live index LTP breaks the pending pattern candle level
+    during the immediately following 5-minute candle.
+    Returns a signal dict on breakout and clears `active_setup`, else None.
+    """
+    setup = state.get("active_setup")
+    if setup is None or live_ltp is None:
+        return None
+
+    log_cb = log_fn or (lambda msg: logging.info(f"[STRATEGY THREE][{index_name}] {msg}"))
+    pat_ts = setup["pattern_ts"]
+
+    if now_ist is not None:
+        pat_naive = pat_ts.replace(tzinfo=None)
+        now_naive = now_ist.replace(tzinfo=None)
+        next_open = pat_naive + datetime.timedelta(minutes=5)
+        next_close = pat_naive + datetime.timedelta(minutes=10)
+        # Do NOT enter at pattern candle close or before the next 5m candle opens
+        if now_naive < next_open:
+            return None
+        if now_naive >= next_close:
+            log_cb(
+                f"Setup expired (next 5m candle window ended for {setup['pattern_name']} @ {pat_ts.strftime('%H:%M')})."
+            )
+            state["active_setup"] = None
+            return None
+
+    sig_dir = setup["signal_direction"]
+    ltp = float(live_ltp)
+    triggered = (ltp > setup["pattern_high"]) if sig_dir == "CE" else (ltp < setup["pattern_low"])
+    if not triggered:
+        return None
+
+    state["active_setup"] = None
+    log_cb(
+        f"Next-candle breakout triggered ({sig_dir})! LTP={ltp:.2f} "
+        f"{'>' if sig_dir == 'CE' else '<'} {setup['trigger_level']:.2f} "
+        f"(Pattern: {setup['pattern_name']} @ {pat_ts.strftime('%H:%M')})"
+    )
+    return {
+        "symbol": index_name,
+        "strategy": "strategy_three",
+        "strategy_name": "strategy_three",
+        "direction": sig_dir,
+        "signal_type": sig_dir,
+        "entry_price": ltp,
+        "pattern_name": setup["pattern_name"],
+        "pattern_ts": pat_ts,
+        "pattern_high": setup["pattern_high"],
+        "pattern_low": setup["pattern_low"],
+        "sl_level": setup["sl_level"],
+        "setup": {
+            "high": setup["pattern_high"],
+            "low": setup["pattern_low"],
+            "time": pat_ts,
+            "pattern_name": setup["pattern_name"],
+        },
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).timestamp(),
+    }

@@ -219,6 +219,7 @@ def _update_running_bot_active_trade(user_id: str, trade_row: dict, new_active: 
                     or (row_ord and cur_ord and row_ord == cur_ord)
                 ):
                     bot["active_trade"] = None
+                    bot["last_trade_closed_at"] = time.time()
             else:
                 bot["active_trade"] = new_active
     except Exception as exc:

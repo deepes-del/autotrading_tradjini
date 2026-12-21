@@ -127,6 +127,7 @@
           <option value="">All Strategies</option>
           <option value="strategy_one">Strategy 1</option>
           <option value="strategy_two">Strategy 2</option>
+          <option value="strategy_three">Strategy 3</option>
         </select>
         <button class="btn btn-danger" onclick="exitAllTrades()">🛑 EXIT ALL TRADES</button>
         <button class="btn btn-ghost" onclick="fetchUsers()"><span id="refresh-icon">↻</span> Refresh</button>
@@ -260,6 +261,8 @@ async function fetchUsers() {
       let stratName = '—';
       if (effStrat === 'strategy_one') stratName = 'Strategy 1';
       else if (effStrat === 'strategy_two') stratName = 'Strategy 2';
+      else if (effStrat === 'strategy_three') stratName = 'Strategy 3';
+      else if (effStrat === 'strategy_two_and_three') stratName = 'Strategy 2 + Strategy 3';
       else if (effStrat) stratName = effStrat;
       const tMode = (u.active_trading_mode || u.configured_trading_mode || u.trading_mode || 'BUYER').toUpperCase();
       const modeBadge = `<span class="badge" style="margin-top:4px;background:${tMode === 'SELLER' ? '#2d1f00' : '#002d1f'};color:${tMode === 'SELLER' ? '#fbbf24' : '#10b981'}">${tMode}</span>`;
@@ -270,14 +273,20 @@ async function fetchUsers() {
           const idxLtpStr = ot.current_index_ltp != null ? Number(ot.current_index_ltp).toFixed(2) : '—';
           const idxSlStr  = ot.index_sl != null ? Number(ot.index_sl).toFixed(2) : '—';
           const idxTgtStr = ot.index_target != null ? Number(ot.index_target).toFixed(2) : '—';
+          const origStratRaw = ot.strategy_name || effStrat || '';
+          const origStratLabel = origStratRaw === 'strategy_three' ? 'Strategy 3' : (origStratRaw === 'strategy_two' ? 'Strategy 2' : (origStratRaw === 'strategy_one' ? 'Strategy 1' : origStratRaw));
+          const origBadge = origStratLabel ? `<span class="badge" style="background:#1e293b;color:#93c5fd">${escHtml(origStratLabel)}</span>` : '';
+          const otMode = String(ot.trading_mode || tMode || 'BUYER').toUpperCase();
+          const otSide = String(ot.entry_side || (otMode === 'SELLER' ? 'SELL' : 'BUY')).toUpperCase();
+          const otModeBadge = `<span class="badge" style="background:${otMode === 'SELLER' ? '#2d1f00' : '#002d1f'};color:${otMode === 'SELLER' ? '#fbbf24' : '#10b981'}">${escHtml(otMode)} (${escHtml(otSide)})</span>`;
           const divider = oi > 0 ? 'border-top:1px solid #1e293b;padding-top:6px;margin-top:6px;' : '';
           return `
             <div style="font-size:.78rem;line-height:1.45;${divider}">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-                <span><strong>${escHtml(ot.symbol)}</strong> <span class="badge badge-open">${escHtml(ot.status)}</span> (Qty: ${ot.remaining_qty})</span>
+                <span><strong>${escHtml(ot.symbol)}</strong> ${origBadge} ${otModeBadge} <span class="badge badge-open">${escHtml(ot.status)}</span> (Qty: ${ot.remaining_qty})</span>
                 <button class="btn btn-danger" style="padding:3px 8px;font-size:.72rem" onclick="exitClientTrade('${u.user_id}','${escHtml(u.name)}','${escHtml(ot.symbol)}','${escHtml(ot.trade_id)}',${ot.remaining_qty || 0})">🛑 EXIT</button>
               </div>
-              <span style="color:#94a3b8">Opt Entry: ₹${ot.entry_price ?? '—'} · Idx LTP: ${idxLtpStr}</span><br>
+              <span style="color:#94a3b8">Opt Entry: ₹${ot.entry_price ?? '—'} · Idx Entry: ${ot.index_entry_price ?? '—'} · Idx LTP: ${idxLtpStr}</span><br>
               <span style="color:#94a3b8">SL: ${idxSlStr} · Tgt: ${idxTgtStr}</span>
             </div>`;
         }).join('');
@@ -473,10 +482,13 @@ async function loadStrategyTrades(uid) {
     const rows = data.trades.map(t => {
       const ts = new Date(t.created_at).toLocaleString('en-IN', {timeZone:'Asia/Kolkata', hour12:false});
       const tMode = (t.trading_mode || (t.side === 'SELL' ? 'SELLER' : 'BUYER')).toUpperCase();
+      const sRaw = String(t.strategy_name || '').toLowerCase();
+      const sLabel = sRaw === 'strategy_three' ? 'Strategy 3' : (sRaw === 'strategy_two' ? 'Strategy 2' : (sRaw === 'strategy_one' ? 'Strategy 1' : (t.strategy_name || '—')));
       return `<tr>
         <td style="font-size:.78rem;color:#94a3b8">${ts}</td>
-        <td style="font-weight:600">${t.symbol}</td>
-        <td>${tMode} (${t.side})</td>
+        <td><span class="badge" style="background:#1e293b;color:#93c5fd">${escHtml(sLabel)}</span></td>
+        <td style="font-weight:600">${escHtml(t.symbol)}</td>
+        <td>${escHtml(tMode)} (${escHtml(t.side)})</td>
         <td>${t.qty}</td>
         <td>${t.entry_price}</td>
         <td>${t.sl}</td>
@@ -487,7 +499,7 @@ async function loadStrategyTrades(uid) {
       <div style="overflow-x:auto">
         <table>
           <thead><tr>
-            <th>Time</th><th>Symbol</th><th>Mode / Side</th><th>Qty</th>
+            <th>Time</th><th>Strategy</th><th>Symbol</th><th>Mode / Side</th><th>Qty</th>
             <th>Signal Entry</th><th>SL</th><th>Target</th>
           </tr></thead>
           <tbody>${rows}</tbody>
@@ -563,9 +575,11 @@ async function loadBrokerTrades(uid) {
         ? exitRecs.map(r => `<div style="font-size:.76rem;margin-top:4px;color:#cbd5e1">Exit Order <code>${escHtml(r.order_id)}</code> · ${escHtml(r.side || exitSide)} · Filled: ${escHtml(r.filled_qty)} · Avg: ₹${escHtml(r.avg_price ?? '—')} · ${escHtml(r.reason || '')} · ${r.timestamp ? escHtml(new Date(r.timestamp).toLocaleString('en-IN', {timeZone:'Asia/Kolkata', hour12:false})) : '—'}</div>`).join('')
         : '<div style="font-size:.76rem;color:#64748b">No confirmed bot exit fills yet</div>';
 
+      const origStratBroker = String(t.strategy_name || '').toLowerCase();
+      const origStratBrokerLbl = origStratBroker === 'strategy_three' ? 'Strategy 3' : (origStratBroker === 'strategy_two' ? 'Strategy 2' : (origStratBroker === 'strategy_one' ? 'Strategy 1' : (t.strategy_name || '—')));
       return `<tr>
         <td style="font-size:.76rem;color:#94a3b8"><strong>In:</strong> ${escHtml(entryDateStr)} ${escHtml(entryTimeStr)}<small style="color:#64748b">${escHtml(entryTimeSrc)}</small><br><strong>Out:</strong> ${escHtml(exitDateStr)} ${escHtml(exitTimeStr)}<small style="color:#64748b">${escHtml(exitTimeSrc)}</small></td>
-        <td style="font-weight:600">${escHtml(t.symbol)}<br><small style="color:${isSeller ? '#fbbf24' : '#10b981'}">${escHtml(tMode)} (${escHtml(entrySide)}/${escHtml(exitSide)})</small><br><small style="color:#64748b">UUID: ${escHtml(String(botUuid).slice(0, 12))}</small></td>
+        <td style="font-weight:600">${escHtml(t.symbol)}<br><span class="badge" style="background:#1e293b;color:#93c5fd">${escHtml(origStratBrokerLbl)}</span> <small style="color:${isSeller ? '#fbbf24' : '#10b981'}">${escHtml(tMode)} (${escHtml(entrySide)}/${escHtml(exitSide)})</small><br><small style="color:#64748b">UUID: ${escHtml(String(botUuid).slice(0, 12))}</small></td>
         <td style="font-size:.76rem">Req: ${reqQty} · Fill: ${entryQty}<br>Exit: ${exitQty} · <strong>Rem: ${remQty}</strong></td>
         <td>₹${escHtml(t.executed_price)}<br><small style="color:#94a3b8">Exit: ${t.exit_price != null ? '₹' + escHtml(t.exit_price) : '—'}</small></td>
         <td style="font-size:.76rem">${escHtml(idxStr)}<br><small style="color:#94a3b8">RR: ${escHtml(t.risk_reward_ratio || '1:2')}</small></td>

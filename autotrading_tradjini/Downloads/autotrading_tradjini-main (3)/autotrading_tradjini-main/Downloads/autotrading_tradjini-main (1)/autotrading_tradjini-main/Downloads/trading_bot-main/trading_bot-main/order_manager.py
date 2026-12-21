@@ -1694,43 +1694,62 @@ def verify_broker_order_placed(
     exclude_order_ids: set[str] | None = None,
 ) -> str | None:
     """
-    Check the broker's order book for a matching order to prevent duplicate execution.
-    Uses unique per-order remarks and optional excluded order IDs.
+    Check the broker's order book AND trade book for a matching order to prevent
+    duplicate execution after an API timeout or connection error.
     Returns the order ID if found, otherwise None.
     """
+    excluded = {str(x) for x in (exclude_order_ids or set())}
     try:
         logging.info(f"[ORDER SAFETY] Checking order book for duplicate check... user={user_id} token={symboltoken} side={side} remarks={remarks}")
         orders_res = get_broker_orders(user_id)
-        if not orders_res["ok"]:
-            return None
-        orders = orders_res["orders"]
-        excluded = {str(x) for x in (exclude_order_ids or set())}
+        if orders_res.get("ok"):
+            for order in orders_res.get("orders", []):
+                ord_tok = order.get("symId")
+                try:
+                    ord_qty = int(float(order.get("qty") or 0))
+                except (TypeError, ValueError):
+                    ord_qty = 0
 
-        for order in orders:
-            ord_tok = order.get("symId")
-            try:
-                ord_qty = int(float(order.get("qty") or 0))
-            except (TypeError, ValueError):
-                ord_qty = 0
+                ord_side = str(order.get("side", "")).lower()
+                ord_remarks = str(order.get("remarks", ""))
+                order_id = str(order.get("orderId") or order.get("orderid") or "")
 
-            ord_side = str(order.get("side", "")).lower()
-            ord_remarks = str(order.get("remarks", ""))
-            order_id = str(order.get("orderId") or order.get("orderid") or "")
+                if order_id and order_id in excluded:
+                    continue
 
-            if order_id and order_id in excluded:
-                continue
-
-            if (
-                str(ord_tok) == str(symboltoken)
-                and int(ord_qty) == int(qty)
-                and ord_side == side.lower()
-                and ord_remarks == remarks
-            ):
-                status = str(order.get("status", "")).lower()
-                if status not in ("rejected", "cancelled", "canceled"):
-                    if order_id:
-                        logging.info(f"[ORDER SAFETY] Duplicate order verified! Found existing order {order_id} with status {status}")
+                if (
+                    str(ord_tok) == str(symboltoken)
+                    and int(ord_qty) == int(qty)
+                    and ord_side == side.lower()
+                    and ord_remarks == remarks
+                ):
+                    status = str(order.get("status", "")).lower()
+                    if status not in ("rejected", "cancelled", "canceled") and order_id:
+                        logging.info(f"[ORDER SAFETY] Duplicate order verified in orderbook! ID={order_id} status={status}")
                         return order_id
+
+        # Fallback: check Tradejini trade book (executed fills) in case orderbook omitted remarks or lagged
+        trades_res = get_broker_trades(user_id)
+        if trades_res.get("ok"):
+            for tr in trades_res.get("trades", []):
+                tr_tok = tr.get("symId") or tr.get("symboltoken")
+                tr_side = str(tr.get("side") or tr.get("transactionType") or "").lower()
+                tr_remarks = str(tr.get("remarks") or "")
+                tr_oid = str(tr.get("orderId") or tr.get("orderid") or "")
+                try:
+                    tr_qty = int(float(tr.get("qty") or tr.get("fillQty") or 0))
+                except (TypeError, ValueError):
+                    tr_qty = 0
+                if tr_oid and tr_oid in excluded:
+                    continue
+                if (
+                    str(tr_tok) == str(symboltoken)
+                    and tr_side == side.lower()
+                    and tr_qty > 0
+                    and (not remarks or not tr_remarks or tr_remarks == remarks)
+                ):
+                    logging.info(f"[ORDER SAFETY] Duplicate order verified in tradebook! ID={tr_oid} qty={tr_qty}")
+                    return tr_oid
     except Exception as exc:
         logging.error(f"[ORDER SAFETY] Error verifying broker state: {exc}")
     return None

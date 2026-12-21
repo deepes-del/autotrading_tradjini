@@ -761,20 +761,20 @@
       <div class="form-group">
         <label>Strategy Selection</label>
         <div class="strategy-grid">
-          <div class="strategy-card active" id="card-strategy_one" onclick="selectStrategy('strategy_one')">
-            <span class="strat-name">Strategy One</span>
-            <span class="active-indicator">✅ ACTIVE</span>
-          </div>
-          <div class="strategy-card" id="card-strategy_two" onclick="selectStrategy('strategy_two')">
-            <span class="strat-name">Strategy Two</span>
-            <span class="active-indicator">✅ ACTIVE</span>
+          <div class="strategy-card active" id="card-strategy_two" onclick="selectStrategy('strategy_two')">
+            <span class="strat-name">Strategy 2</span>
+            <span class="active-indicator">● SELECTED</span>
           </div>
           <div class="strategy-card" id="card-strategy_three" onclick="selectStrategy('strategy_three')">
-            <span class="strat-name">Strategy Three</span>
-            <span class="active-indicator">✅ ACTIVE</span>
+            <span class="strat-name">Strategy 3</span>
+            <span class="active-indicator">● SELECTED</span>
+          </div>
+          <div class="strategy-card" id="card-strategy_two_and_three" onclick="selectStrategy('strategy_two_and_three')">
+            <span class="strat-name">Strategy 2 + Strategy 3</span>
+            <span class="active-indicator">● SELECTED</span>
           </div>
         </div>
-        <input type="hidden" id="selected-strategy" value="strategy_one">
+        <input type="hidden" id="selected-strategy" value="strategy_two">
       </div>
       <div class="form-group">
         <label>Risk-Reward Ratio</label>
@@ -1206,7 +1206,7 @@
           document.getElementById('lots').value = cfg.lots || 1;
         } else {
           // Defaults if no config found
-          selectStrategy('strategy_one', false);
+          selectStrategy('strategy_two', false);
           document.getElementById('risk-reward').value = data.risk_reward_ratio || '1:2';
           document.getElementById('sl-protection').value = data.sl_protection_mode || 'INDEX_ONLY';
           document.getElementById('lots').value = 1;
@@ -1218,13 +1218,16 @@
     }
 
     function selectStrategy(val, shouldSave = true) {
-      document.getElementById('selected-strategy').value = val;
+      const allowed = ['strategy_two', 'strategy_three', 'strategy_two_and_three'];
+      const norm = allowed.includes(val) ? val : 'strategy_two';
+      document.getElementById('selected-strategy').value = norm;
 
-      // Update UI classes
+      // Update UI classes (only the chosen mode is active)
       document.querySelectorAll('.strategy-card').forEach(card => {
         card.classList.remove('active');
       });
-      document.getElementById(`card-${val}`).classList.add('active');
+      const cardEl = document.getElementById(`card-${norm}`);
+      if (cardEl) cardEl.classList.add('active');
 
       updateStrategyUI();
       if (shouldSave) saveBotConfig();
@@ -1273,9 +1276,10 @@
       const lots = Math.max(1, parseInt(document.getElementById('lots').value) || 1);
       const totalQty = lots * currentLotSize;
 
-      let stratName = 'Strategy One';
-      if (strategy === 'strategy_two') stratName = 'Strategy Two';
-      else if (strategy === 'strategy_three') stratName = 'Strategy Three';
+      let stratName = 'Strategy 2';
+      if (strategy === 'strategy_three') stratName = 'Strategy 3';
+      else if (strategy === 'strategy_two_and_three') stratName = 'Strategy 2 + Strategy 3';
+      else if (strategy === 'strategy_one') stratName = 'Strategy 1';
       document.getElementById('r-strategy').textContent = stratName;
       document.getElementById('r-index').textContent = document.getElementById('index').value;
       document.getElementById('r-lots').textContent = lots;
@@ -1297,9 +1301,10 @@
       const lots = Math.max(1, parseInt(document.getElementById('lots').value) || 1);
       const totalQty = lots * currentLotSize;
 
-      let stratLabel = 'Strategy One';
-      if (strategy === 'strategy_two') stratLabel = 'Strategy Two';
-      else if (strategy === 'strategy_three') stratLabel = 'Strategy Three';
+      let stratLabel = 'Strategy 2';
+      if (strategy === 'strategy_three') stratLabel = 'Strategy 3';
+      else if (strategy === 'strategy_two_and_three') stratLabel = 'Strategy 2 + Strategy 3';
+      else if (strategy === 'strategy_one') stratLabel = 'Strategy 1';
 
       const protLabel = sl_protection_mode === 'OPTION_SL_PROTECTION' ? 'Option SL Protection' : 'Index Only (Default)';
       const msg =

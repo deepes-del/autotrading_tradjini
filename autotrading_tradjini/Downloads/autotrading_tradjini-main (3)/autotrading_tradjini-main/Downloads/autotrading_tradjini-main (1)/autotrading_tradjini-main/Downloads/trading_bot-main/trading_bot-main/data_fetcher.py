@@ -115,68 +115,8 @@ SHARED_SIGNALS = {
 }
 
 STRATEGY_THREE_STATE = {
-    "NIFTY": {
-        "last_processed_setup": None,
-        "CE": {
-            "state": "WAIT_SETUP",
-            "setup_timestamp": None,
-            "setup_low": None,
-            "setup_high": None,
-            "setup_ema": None,
-            "current_stoploss": None,
-            "trade_active": False,
-            "option_symbol": None,
-            "option_token": None,
-            "atm_strike": None,
-            "last_processed_setup": None,
-            "last_exit_timestamp": None
-        },
-        "PE": {
-            "state": "WAIT_SETUP",
-            "setup_timestamp": None,
-            "setup_low": None,
-            "setup_high": None,
-            "setup_ema": None,
-            "current_stoploss": None,
-            "trade_active": False,
-            "option_symbol": None,
-            "option_token": None,
-            "atm_strike": None,
-            "last_processed_setup": None,
-            "last_exit_timestamp": None
-        }
-    },
-    "BANKNIFTY": {
-        "last_processed_setup": None,
-        "CE": {
-            "state": "WAIT_SETUP",
-            "setup_timestamp": None,
-            "setup_low": None,
-            "setup_high": None,
-            "setup_ema": None,
-            "current_stoploss": None,
-            "trade_active": False,
-            "option_symbol": None,
-            "option_token": None,
-            "atm_strike": None,
-            "last_processed_setup": None,
-            "last_exit_timestamp": None
-        },
-        "PE": {
-            "state": "WAIT_SETUP",
-            "setup_timestamp": None,
-            "setup_low": None,
-            "setup_high": None,
-            "setup_ema": None,
-            "current_stoploss": None,
-            "trade_active": False,
-            "option_symbol": None,
-            "option_token": None,
-            "atm_strike": None,
-            "last_processed_setup": None,
-            "last_exit_timestamp": None
-        }
-    }
+    "NIFTY": strategy_three.make_empty_state(),
+    "BANKNIFTY": strategy_three.make_empty_state(),
 }
 
 market_cache_lock = threading.RLock()
@@ -208,59 +148,14 @@ def get_cached_option_candles(user_id: str, token: str, index_latest_ts) -> pd.D
     return df
 
 
-def is_strategy_three_trade_active(index_name: str, opt_type: str = None) -> bool:
-    """
-    Returns True if ANY Strategy Three trade or setup is active for index_name.
-    Ensures:
-    - Only ONE Strategy Three trade is allowed per Index.
-    - If NIFTY has any active Strategy Three trade (CE or PE), ignore every new setup.
-    - Do not allow simultaneous CE and PE trades for the same Index.
-    """
-    try:
-        # 1. Check central state machine for index_name (both CE and PE)
-        if index_name in STRATEGY_THREE_STATE:
-            for side in ["CE", "PE"]:
-                st = STRATEGY_THREE_STATE[index_name].get(side, {})
-                if st.get("state") in ["WAIT_ENTRY", "TRADE_ACTIVE", "TRAIL_STOP"] or st.get("trade_active"):
-                    return True
-
-        # 2. Check all running user bots for active_trade on index_name
-        import main
-        with main.bot_lock:
-            for u_id, bot_info in list(main.running_bots.items()):
-                cfg = bot_info.get("config", {})
-                if cfg.get("strategy") == "strategy_three" and cfg.get("index") == index_name:
-                    active_trade = bot_info.get("active_trade")
-                    if active_trade is not None:
-                        return True
-    except Exception as e:
-        logging.error(f"Error in is_strategy_three_trade_active: {e}")
-    return False
-
-
 def reset_strategy_three_state(index_name: str, opt_type: str = None):
     """
-    Safely resets Strategy Three state for index_name back to WAIT_SETUP while
-    PRESERVING last_processed_setup to prevent duplicate setup evaluation on the same candle.
+    Clear any pending Strategy 3 breakout setup for `index_name` while preserving
+    the daily 9:15 reference candle and 10:00 direction confirmation.
     """
     with market_cache_lock:
         if index_name in STRATEGY_THREE_STATE:
-            sides = [opt_type] if opt_type in ["CE", "PE"] else ["CE", "PE"]
-            for side in sides:
-                st = STRATEGY_THREE_STATE[index_name][side]
-                old_state = st.get("state")
-                st["state"] = "WAIT_SETUP"
-                st["setup_timestamp"] = None
-                st["setup_low"] = None
-                st["setup_high"] = None
-                st["setup_ema"] = None
-                st["current_stoploss"] = None
-                st["trade_active"] = False
-                st["option_symbol"] = None
-                st["option_token"] = None
-                st["atm_strike"] = None
-                if old_state != "WAIT_SETUP":
-                    broadcast_strategy_three_log(f"[STATE TRANSITION] {index_name} {side}: {old_state} -> WAIT_SETUP")
+            STRATEGY_THREE_STATE[index_name]["active_setup"] = None
 
 
 
@@ -605,6 +500,29 @@ def _poll_active_index_ltp_once() -> None:
                 MARKET_DATA_HEALTH[index_name]["last_success_ts"] = poll_ts
                 MARKET_DATA_HEALTH[index_name]["consecutive_failures"] = 0
                 MARKET_DATA_HEALTH[index_name]["last_error"] = None
+
+                # Immediate 2-second intrabar breakout evaluation for Strategy Three
+                s3_state = STRATEGY_THREE_STATE.get(index_name)
+                if s3_state and s3_state.get("active_setup") is not None:
+                    ist_now = datetime.datetime.now(pytz.timezone("Asia/Kolkata"))
+                    s3_sig = strategy_three.check_next_candle_breakout(
+                        index_name,
+                        s3_state,
+                        float(live_ltp),
+                        now_ist=ist_now,
+                        log_fn=lambda msg: broadcast_strategy_three_log(f"[{index_name}] {msg}"),
+                    )
+                    if s3_sig is not None:
+                        data_fresh, fresh_reason = is_market_data_fresh(index_name)
+                        if data_fresh:
+                            SHARED_SIGNALS[index_name]["strategy_three"] = s3_sig
+                        else:
+                            broadcast_strategy_three_log(
+                                f"⚠️ [{index_name}] Skipped Strategy Three intrabar breakout — stale data ({fresh_reason})"
+                            )
+                        SHARED_SETUPS[index_name]["strategy_three"] = None
+                    elif s3_state.get("active_setup") is None:
+                        SHARED_SETUPS[index_name]["strategy_three"] = None
             else:
                 MARKET_DATA_HEALTH[index_name]["consecutive_failures"] += 1
                 MARKET_DATA_HEALTH[index_name]["last_error"] = "Tradejini index LTP unavailable"
@@ -739,7 +657,7 @@ def _market_data_engine_loop():
                 logging.error(f"Error checking active bot indices: {e}")
 
             for idx_name in ["NIFTY", "BANKNIFTY"]:
-                if any(STRATEGY_THREE_STATE[idx_name][ot]["state"] != "WAIT_SETUP" for ot in ["CE", "PE"]):
+                if STRATEGY_THREE_STATE.get(idx_name, {}).get("active_setup") is not None:
                     active_indices.add(idx_name)
 
             if not active_indices:
@@ -892,267 +810,49 @@ def _market_data_engine_loop():
                         index_name, "strategy_two", None, None, None, None, latest_ts, live_ltp, last_candle_time, is_new_candle=False
                     )
 
-                # Strategy Three (Centralized Option EMA21 Strategy)
-                is_idx_active = False
+                # Strategy Three (9:15 First Candle + 10:00 Direction + Pine Script Patterns)
+                is_s3_active = False
                 try:
                     import main
                     with main.bot_lock:
                         for u_id, bot_info in list(main.running_bots.items()):
                             cfg = bot_info.get("config", {})
-                            if cfg.get("strategy") == "strategy_three" and cfg.get("index", "").upper() == index_name:
-                                is_idx_active = True
+                            if cfg.get("strategy") in ("strategy_three", "strategy_two_and_three") and cfg.get("index", "").upper() == index_name:
+                                is_s3_active = True
                                 break
                 except Exception:
                     pass
 
-                if not is_idx_active:
-                    if any(STRATEGY_THREE_STATE[index_name][ot]["state"] != "WAIT_SETUP" for ot in ["CE", "PE"]):
-                        is_idx_active = True
+                if is_s3_active or STRATEGY_THREE_STATE[index_name].get("active_setup") is not None:
+                    try:
+                        ist_now = datetime.datetime.now(pytz.timezone("Asia/Kolkata"))
+                        with market_cache_lock:
+                            s3_state = STRATEGY_THREE_STATE[index_name]
+                            strategy_three.process_completed_candles(
+                                index_name,
+                                s3_state,
+                                df,
+                                now_ist=ist_now,
+                                log_fn=lambda msg: broadcast_strategy_three_log(f"[{index_name}] {msg}"),
+                            )
+                            SHARED_SETUPS[index_name]["strategy_three"] = s3_state.get("active_setup")
 
-                if is_idx_active:
-                    import order_manager
-                    user_id = order_manager._get_any_active_user_id()
-                    if user_id and live_ltp is not None:
-                        try:
-                            raw_df = raw_dfs.get(index_name)
-                            if raw_df is None or raw_df.empty:
-                                raw_df = df
-                                
-                            # Global check if Index has active trade/setup (blocks both CE and PE setup evaluation)
-                            index_has_active_trade = is_strategy_three_trade_active(index_name)
-
-                            for opt_type in ["CE", "PE"]:
-                                state = STRATEGY_THREE_STATE[index_name][opt_type]
-                                current_state = state["state"]
-
-                                # Enforce Trade Entry Time Window constraint: 10:00 AM IST to 3:00 PM IST
-                                ist = pytz.timezone('Asia/Kolkata')
-                                ist_now = datetime.datetime.now(ist)
-                                in_trading_window = datetime.time(10, 0) <= ist_now.time() < datetime.time(15, 0)
-
-                                if not in_trading_window:
-                                    if current_state in ["WAIT_SETUP", "WAIT_ENTRY"]:
-                                        if current_state == "WAIT_ENTRY":
-                                            broadcast_strategy_three_log(f"🕒 Time limit reached (3:00 PM). Resetting {index_name} {opt_type} setup.")
-                                            reset_strategy_three_state(index_name, opt_type)
-                                        continue
-
-                                if current_state == "WAIT_SETUP":
-                                    # Rule: If Index has any active Strategy Three trade (CE or PE), ignore every new setup.
-                                    if index_has_active_trade:
-                                        continue
-                                        
-                                    if df is not None and not df.empty:
-                                        latest_candle = df.iloc[-1]
-                                        latest_ts = latest_candle['timestamp_ist']
-                                        
-                                        # Index-level and side-level duplicate setup protection
-                                        index_last_setup = STRATEGY_THREE_STATE[index_name].get("last_processed_setup")
-                                        if index_last_setup != latest_ts and state.get("last_processed_setup") != latest_ts:
-                                            if 'EMA21' in latest_candle:
-                                                ema21 = float(latest_candle['EMA21'])
-                                                low = float(latest_candle['low'])
-                                                high = float(latest_candle['high'])
-                                                close = float(latest_candle['close'])
-                                                
-                                                setup_match = False
-                                                if opt_type == "CE":
-                                                    setup_match = strategy_three.check_setup_ce(low, close, ema21)
-                                                    if setup_match:
-                                                        state["setup_low"] = low
-                                                        state["setup_high"] = None
-                                                else:
-                                                    setup_match = strategy_three.check_setup_pe(high, close, ema21)
-                                                    if setup_match:
-                                                        state["setup_low"] = None
-                                                        state["setup_high"] = high
-                                                        
-                                                if setup_match:
-                                                    # Instantly update duplicate setup protection at Index level
-                                                    STRATEGY_THREE_STATE[index_name]["last_processed_setup"] = latest_ts
-                                                    state["last_processed_setup"] = latest_ts
-                                                    
-                                                    state["state"] = "WAIT_ENTRY"
-                                                    state["setup_timestamp"] = latest_ts
-                                                    state["setup_ema"] = ema21
-                                                    state["trade_active"] = False
-                                                    state["option_symbol"] = None
-                                                    state["option_token"] = None
-                                                    state["atm_strike"] = None
-                                                    
-                                                    direction_str = "CALL" if opt_type == "CE" else "PUT"
-                                                    setup_val_str = f"Setup Low : {low:.2f}" if opt_type == "CE" else f"Setup High : {high:.2f}"
-                                                    
-                                                    broadcast_strategy_three_log(
-                                                        f"[STATE TRANSITION] {index_name} {opt_type}: WAIT_SETUP -> WAIT_ENTRY\n"
-                                                        f"[SETUP]\n"
-                                                        f"Index : {index_name}\n"
-                                                        f"Direction : {direction_str}\n"
-                                                        f"{setup_val_str}\n"
-                                                        f"EMA21 : {ema21:.2f}\n"
-                                                        f"Candle TS : {latest_ts.strftime('%H:%M:%S')}"
-                                                    )
-                                                    
-                                elif current_state == "WAIT_ENTRY":
-                                    setup_ts = state["setup_timestamp"]
-                                    setup_ema = state["setup_ema"]
-                                    
-                                    expected_confirm_ts = setup_ts + datetime.timedelta(minutes=5)
-                                    
-                                    if df is not None and not df.empty:
-                                        latest_candle = df.iloc[-1]
-                                        latest_ts = latest_candle['timestamp_ist']
-                                        
-                                        if latest_ts == expected_confirm_ts:
-                                            open_price = float(latest_candle['open'])
-                                            low_price = float(latest_candle['low'])
-                                            high_price = float(latest_candle['high'])
-                                            ema_val = float(latest_candle['EMA21']) if 'EMA21' in latest_candle else setup_ema
-                                            
-                                            trigger_signal = False
-                                            if opt_type == "CE":
-                                                trigger_signal = strategy_three.check_confirmation_ce(open_price, low_price, ema_val)
-                                            else:
-                                                trigger_signal = strategy_three.check_confirmation_pe(open_price, high_price, ema_val)
-                                                
-                                            if trigger_signal:
-                                                data_fresh, fresh_reason = is_market_data_fresh(index_name)
-                                                if not data_fresh:
-                                                    broadcast_strategy_three_log(f"⚠️ Skipped Strategy Three entry — stale market data ({fresh_reason})")
-                                                    reset_strategy_three_state(index_name, opt_type)
-                                                    continue
-                                                step = 50 if index_name == "NIFTY" else 100
-                                                atm_strike = round(live_ltp / step) * step
-                                                opt_tok, opt_sym, option_ltp = order_manager.select_atm_option(
-                                                    user_id=user_id,
-                                                    index_ltp=live_ltp,
-                                                    index_name=index_name,
-                                                    option_type=opt_type
-                                                )
-                                                rev_type = "PE" if opt_type == "CE" else "CE"
-                                                rev_tok, rev_sym, rev_ltp = order_manager.select_atm_option(
-                                                    user_id=user_id,
-                                                    index_ltp=live_ltp,
-                                                    index_name=index_name,
-                                                    option_type=rev_type
-                                                )
-                                                
-                                                if opt_tok and option_ltp is not None:
-                                                    state["state"] = "TRADE_ACTIVE"
-                                                    state["trade_active"] = True
-                                                    state["option_symbol"] = opt_sym
-                                                    state["option_token"] = opt_tok
-                                                    state["atm_strike"] = atm_strike
-                                                    state["signal_time"] = time.time()
-                                                    
-                                                    if opt_type == "CE":
-                                                        state["current_stoploss"] = state["setup_low"]
-                                                    else:
-                                                        state["current_stoploss"] = state["setup_high"]
-                                                        
-                                                    with market_cache_lock:
-                                                        SHARED_SIGNALS[index_name]["strategy_three"] = {
-                                                            "strategy_name": "strategy_three",
-                                                            "signal_type": opt_type,
-                                                            "option_symbol": opt_sym,
-                                                            "option_token": opt_tok,
-                                                            "atm_strike": atm_strike,
-                                                            "option_ltp": option_ltp,
-                                                            "timestamp": time.time(),
-                                                            "opt_tok": opt_tok,
-                                                            "opt_sym": opt_sym,
-                                                            "options": {
-                                                                opt_type: {"opt_tok": opt_tok, "opt_sym": opt_sym, "option_ltp": option_ltp},
-                                                                rev_type: {"opt_tok": rev_tok, "opt_sym": rev_sym, "option_ltp": rev_ltp},
-                                                            },
-                                                            "setup_low": state["setup_low"],
-                                                            "setup_high": state["setup_high"],
-                                                            "setup_ema": state["setup_ema"],
-                                                            "current_stoploss": state["current_stoploss"]
-                                                        }
-                                                        
-                                                    opt_code_str = "CE" if opt_type == "CE" else "PE"
-                                                    broadcast_strategy_three_log(
-                                                        f"[STATE TRANSITION] {index_name} {opt_type}: WAIT_ENTRY -> TRADE_ACTIVE\n"
-                                                        f"[ENTRY]\n"
-                                                        f"BUY ATM {opt_code_str}\n"
-                                                        f"Strike : {atm_strike} {opt_code_str}\n"
-                                                        f"Index : {index_name}\n"
-                                                        f"Stop Loss : {state['current_stoploss']:.2f}"
-                                                    )
-                                                else:
-                                                    logging.error(f"[STRATEGY THREE] Failed to resolve ATM option instrument for {index_name} {opt_type}")
-                                                    reset_strategy_three_state(index_name, opt_type)
-                                            else:
-                                                cond_str = (
-                                                    f"open ({open_price:.2f}) > EMA ({ema_val:.2f}) and low ({low_price:.2f}) > EMA ({ema_val:.2f})"
-                                                    if opt_type == "CE" else
-                                                    f"open ({open_price:.2f}) < EMA ({ema_val:.2f}) and high ({high_price:.2f}) < EMA ({ema_val:.2f})"
-                                                )
-                                                broadcast_strategy_three_log(
-                                                    f"❌ Confirmation candle {latest_ts.strftime('%H:%M')} failed condition: {cond_str}. Resetting setup."
-                                                )
-                                                reset_strategy_three_state(index_name, opt_type)
-                                                
-                                        elif latest_ts > expected_confirm_ts:
-                                            broadcast_strategy_three_log(
-                                                f"❌ Current completed candle {latest_ts.strftime('%H:%M')} is past the expected next candle. Resetting setup."
-                                            )
-                                            reset_strategy_three_state(index_name, opt_type)
-                                            
-                                elif current_state == "TRADE_ACTIVE":
-                                    is_active = is_strategy_three_trade_active(index_name)
-                                    if is_active:
-                                        state["state"] = "TRAIL_STOP"
-                                        state["trade_active"] = True
-                                        state["last_trailed_candle_ts"] = df.iloc[-1]['timestamp_ist'] if df is not None and not df.empty else None
-                                        broadcast_strategy_three_log(
-                                            f"[STATE TRANSITION] {index_name} {opt_type}: TRADE_ACTIVE -> TRAIL_STOP\n"
-                                            f"[ENTRY TRIGGERED] | {index_name} {opt_type} (Option: {state['option_symbol']})"
-                                        )
-                                        
-                                elif current_state == "TRAIL_STOP":
-                                    if df is not None and not df.empty:
-                                        latest_candle = df.iloc[-1]
-                                        latest_ts = latest_candle['timestamp_ist']
-                                        
-                                        if latest_ts != state.get("last_trailed_candle_ts"):
-                                            prev_sl = state["current_stoploss"]
-                                            if opt_type == "CE":
-                                                prev_low = float(latest_candle['low'])
-                                                if prev_low > prev_sl:
-                                                    state["current_stoploss"] = prev_low
-                                                    broadcast_strategy_three_log(
-                                                        f"[TRAIL]\n"
-                                                        f"[TRAIL STOP UPDATED]\n"
-                                                        f"Old SL : {prev_sl:.2f}\n"
-                                                        f"New SL : {prev_low:.2f}\n"
-                                                        f"Candle TS : {latest_ts.strftime('%H:%M')}"
-                                                    )
-                                            else: # PE
-                                                prev_high = float(latest_candle['high'])
-                                                if prev_high < prev_sl:
-                                                    state["current_stoploss"] = prev_high
-                                                    broadcast_strategy_three_log(
-                                                        f"[TRAIL]\n"
-                                                        f"[TRAIL STOP UPDATED]\n"
-                                                        f"Old SL : {prev_sl:.2f}\n"
-                                                        f"New SL : {prev_high:.2f}\n"
-                                                        f"Candle TS : {latest_ts.strftime('%H:%M')}"
-                                                    )
-                                            state["last_trailed_candle_ts"] = latest_ts
-                                            
-                                    is_active = is_strategy_three_trade_active(index_name)
-                                    if not is_active:
-                                        broadcast_strategy_three_log(
-                                            f"[STATE TRANSITION] {index_name} {opt_type}: TRAIL_STOP -> WAIT_SETUP\n"
-                                            f"[EXIT]\n"
-                                            f"Reason : Index touched trailing stop\n"
-                                            f"Exit Index : {live_ltp:.2f}"
-                                        )
-                                        reset_strategy_three_state(index_name, opt_type)
-                        except Exception as ex:
-                            logging.error(f"[STRATEGY THREE ERROR] Exception: {ex}", exc_info=True)
+                            s3_sig = strategy_three.check_next_candle_breakout(
+                                index_name,
+                                s3_state,
+                                live_ltp,
+                                now_ist=ist_now,
+                                log_fn=lambda msg: broadcast_strategy_three_log(f"[{index_name}] {msg}"),
+                            )
+                            if s3_sig is not None:
+                                data_fresh, fresh_reason = is_market_data_fresh(index_name)
+                                if not data_fresh:
+                                    broadcast_strategy_three_log(f"⚠️ [{index_name}] Skipped Strategy Three entry — stale market data ({fresh_reason})")
+                                else:
+                                    SHARED_SIGNALS[index_name]["strategy_three"] = s3_sig
+                                SHARED_SETUPS[index_name]["strategy_three"] = None
+                    except Exception as ex:
+                        logging.error(f"[STRATEGY THREE ERROR] Exception: {ex}", exc_info=True)
 
         except Exception as err:
             logging.exception(f"[MARKET ENGINE ERROR] Error in loop: {err}")
@@ -1743,7 +1443,7 @@ def broadcast_strategy_three_log(message: str) -> None:
         with main.bot_lock:
             for u_id, bot_info in list(main.running_bots.items()):
                 cfg = bot_info.get("config", {})
-                if cfg.get("strategy") == "strategy_three":
+                if cfg.get("strategy") in ("strategy_three", "strategy_two_and_three"):
                     main.add_log(u_id, message)
     except Exception:
         pass

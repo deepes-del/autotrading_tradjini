@@ -7,6 +7,7 @@ passes it into every data_fetcher / order_manager call via a lightweight
 'broker_ctx' dict — no global credentials anywhere.
 """
 
+import os
 import time
 import uuid
 import logging
@@ -426,7 +427,7 @@ def close_broker_trade(
                 update_payload,
             )
 
-            # Sync in-memory active_trade remaining qty if partial exit occurred
+            # Sync in-memory active_trade remaining qty if partial exit occurred, or record closure timestamp
             if not is_fully_closed:
                 with bot_lock:
                     bot_entry = running_bots.get(user_id)
@@ -435,6 +436,11 @@ def close_broker_trade(
                         mem_active["trade_qty"] = remaining_qty
                         mem_active["remaining_bot_qty"] = remaining_qty
                         mem_active["exit_in_progress"] = False
+            else:
+                with bot_lock:
+                    bot_entry = running_bots.get(user_id)
+                    if bot_entry is not None:
+                        bot_entry["last_trade_closed_at"] = time.time()
 
         logging.info(
             f"[BROKER TRADE {'CLOSED' if is_fully_closed else 'PARTIAL EXIT'}] user={user_id} "
@@ -528,6 +534,95 @@ def normalize_sl_protection_mode(val: str | None) -> str:
     if raw in ("OPTION_SL_PROTECTION", "OPTION_SL", "OPTION"):
         return "OPTION_SL_PROTECTION"
     return "INDEX_ONLY"
+
+
+def normalize_strategy_selection(val: str | None) -> str:
+    """Normalize client strategy mode ('strategy_one', 'strategy_two', 'strategy_three', 'strategy_two_and_three')."""
+    raw = str(val or "strategy_two").strip().lower()
+    if raw in ("strategy_two_and_three", "strategy_2_and_3", "both", "s2_s3"):
+        return "strategy_two_and_three"
+    if raw in ("strategy_three", "strategy_3", "s3"):
+        return "strategy_three"
+    if raw in ("strategy_one", "strategy_1", "s1"):
+        return "strategy_one"
+    return "strategy_two"
+
+
+def get_enabled_strategies(selected_strategy: str | None) -> list[str]:
+    norm = normalize_strategy_selection(selected_strategy)
+    if norm == "strategy_two_and_three":
+        return ["strategy_two", "strategy_three"]
+    if norm == "strategy_three":
+        return ["strategy_three"]
+    if norm == "strategy_one":
+        return ["strategy_one"]
+    return ["strategy_two"]
+
+
+_entry_perm_lock = threading.Lock()
+_inflight_entry_users: set[str] = set()
+
+
+def acquire_client_entry_permission(
+    user_id: str,
+    strategy_name: str,
+    selected_strategy: str | None = None,
+) -> tuple[bool, str | None]:
+    """
+    Simple one-open-trade check per client across Strategy 2 and Strategy 3:
+      1. Verify strategy is enabled by client configuration.
+      2. Verify daily 5-trade limit has not been reached.
+      3. Verify no OPEN trade exists in `broker_trades` (including partial fills).
+      4. Prevent simultaneous in-flight entries for the same client.
+    """
+    if selected_strategy is not None:
+        enabled = get_enabled_strategies(selected_strategy)
+        if strategy_name not in enabled:
+            return False, f"Strategy {strategy_name} disabled by client configuration ({selected_strategy})"
+
+    with _entry_perm_lock:
+        if user_id in _inflight_entry_users:
+            return False, f"Entry already in progress for client {user_id}"
+        _inflight_entry_users.add(user_id)
+
+    try:
+        if get_trades_count_today(user_id) >= config.MAX_TRADES_PER_DAY:
+            with _entry_perm_lock:
+                _inflight_entry_users.discard(user_id)
+            return False, f"Max daily trades ({config.MAX_TRADES_PER_DAY}) reached"
+
+        from supabase_client import supabase, supabase_retry
+        import broker_sync
+        open_res = supabase_retry(
+            lambda: supabase.table("broker_trades")
+            .select("id, strategy_name, status, remaining_bot_qty, remaining_qty, entry_filled_qty, executed_entry_qty, qty")
+            .eq("user_id", user_id)
+            .eq("status", "OPEN")
+            .execute()
+        )
+        open_rows = (open_res.data or []) if open_res else []
+        for r in open_rows:
+            rem = broker_sync._safe_int(
+                r.get("remaining_bot_qty") if r.get("remaining_bot_qty") is not None else r.get("remaining_qty"),
+                broker_sync._safe_int(r.get("entry_filled_qty") or r.get("executed_entry_qty") or r.get("qty"), 0),
+            )
+            if rem > 0 or str(r.get("status") or "").upper() == "OPEN":
+                existing_strat = r.get("strategy_name") or "existing trade"
+                with _entry_perm_lock:
+                    _inflight_entry_users.discard(user_id)
+                return False, f"Client {user_id} already has an OPEN trade ({existing_strat}, rem_qty={rem})"
+
+        return True, None
+    except Exception as exc:
+        with _entry_perm_lock:
+            _inflight_entry_users.discard(user_id)
+        return False, f"Entry permission check failed: {exc}"
+
+
+def release_client_entry_permission(user_id: str) -> None:
+    """Release the in-flight entry guard once entry completes or fails."""
+    with _entry_perm_lock:
+        _inflight_entry_users.discard(user_id)
 
 
 INDEX_SL_BUFFER_POINTS = 1.0
@@ -801,12 +896,72 @@ def _execute_entry_trade(
         index_name=user_index,
     )
 
-    # 6. Place Entry Order under per-user sync lock to prevent sync race mid-entry
+    # 6. Place Entry Order under per-user sync lock + one-open-trade check
     sync_lock = broker_sync._get_user_sync_lock(user_id)
     with sync_lock:
-        if get_trades_count_today(user_id) >= config.MAX_TRADES_PER_DAY:
-            add_log(user_id, f"🚫 Max daily trades ({config.MAX_TRADES_PER_DAY}) reached — blocking new entry order.")
+        perm_ok, perm_reason = acquire_client_entry_permission(user_id, user_strategy)
+        if not perm_ok:
+            add_log(user_id, f"🚫 Entry blocked ({user_strategy}): {perm_reason}")
+            logging.warning(f"[ENTRY PERM BLOCKED] user={user_id} strat={user_strategy} reason={perm_reason}")
             return None
+        try:
+            return _execute_entry_under_lock(
+                user_id=user_id,
+                user_index=user_index,
+                user_strategy=user_strategy,
+                mode=mode,
+                entry_side=entry_side,
+                exit_side=exit_side,
+                valid_qty=valid_qty,
+                opt_tok=opt_tok,
+                opt_sym=opt_sym,
+                option_ltp=option_ltp,
+                target_opt_type=target_opt_type,
+                signal_direction=signal_direction,
+                strat_id=strat_id,
+                strat_entry_price=strat_entry_price,
+                strat_sl_price=strat_sl_price,
+                strat_target_price=strat_target_price,
+                setup=setup,
+                place_broker_sl=place_broker_sl,
+                expiry=expiry,
+                lots=lots,
+                resolved_lot_size=int(lot_size_used or order_manager.get_lot_size_for_symbol(user_index)),
+                rr_label=parse_risk_reward_ratio(risk_reward_ratio)[0],
+                prot_mode=normalize_sl_protection_mode(sl_protection_mode),
+                fallback_candle_range=fallback_candle_range,
+            )
+        finally:
+            release_client_entry_permission(user_id)
+
+
+def _execute_entry_under_lock(
+    user_id: str,
+    user_index: str,
+    user_strategy: str,
+    mode: str,
+    entry_side: str,
+    exit_side: str,
+    valid_qty: int,
+    opt_tok: str,
+    opt_sym: str,
+    option_ltp: float,
+    target_opt_type: str,
+    signal_direction: str,
+    strat_id: str | None,
+    strat_entry_price: float,
+    strat_sl_price: float,
+    strat_target_price: float,
+    setup: dict | None,
+    place_broker_sl: bool,
+    expiry: str | None,
+    lots: int,
+    resolved_lot_size: int,
+    rr_label: str,
+    prot_mode: str,
+    fallback_candle_range: float | None,
+) -> dict | None:
+    if True:
         baseline_net_qty = None
         try:
             pre_pos_res = order_manager.get_broker_positions(user_id)
@@ -865,10 +1020,6 @@ def _execute_entry_trade(
 
         executed_price = float(exec_info["avg_price"] or option_ltp)
         add_log(user_id, f"✅ {entry_side} executed ({mode}) at ₹{executed_price:.2f} | Qty: {actual_qty} | Order: {entry_order_id}")
-
-        prot_mode = normalize_sl_protection_mode(sl_protection_mode)
-        rr_label, _ = parse_risk_reward_ratio(risk_reward_ratio)
-        resolved_lot_size = int(lot_size_used or order_manager.get_lot_size_for_symbol(user_index, opt_tok))
 
         protective_option_sl = None
         if prot_mode == "OPTION_SL_PROTECTION" and place_broker_sl:
@@ -1432,6 +1583,7 @@ def admin_exit_user_trade(user_id: str, trade_id: str | int | None = None) -> di
                 ):
                     if final_status == "CLOSED" or final_rem_qty == 0:
                         bot_entry["active_trade"] = None
+                        bot_entry["last_trade_closed_at"] = time.time()
                     else:
                         mem_active["trade_qty"] = final_rem_qty
                         mem_active["remaining_bot_qty"] = final_rem_qty
@@ -1611,10 +1763,60 @@ def get_trades_count_today(user_id: str) -> int:
         return 0
 
 
+def discard_open_trade_signals(
+    user_index: str,
+    enabled_strategies: list[str],
+    last_processed_signal_times: dict[str, float],
+    max_signal_ts: float | None = None,
+) -> None:
+    """
+    Mark any central signal generated before or during an OPEN trade as already processed
+    for each enabled strategy so it cannot execute late after the trade closes.
+    When `max_signal_ts` is provided, signals generated strictly after `max_signal_ts`
+    (i.e. genuinely fresh post-closure signals) are preserved.
+    """
+    index_signals = data_fetcher.SHARED_SIGNALS.get(user_index, {})
+    if not isinstance(index_signals, dict):
+        return
+    for sig_strat in enabled_strategies:
+        sig = index_signals.get(sig_strat)
+        if not isinstance(sig, dict) or sig.get("timestamp") is None:
+            continue
+        sig_ts = float(sig["timestamp"])
+        if max_signal_ts is not None and sig_ts > float(max_signal_ts):
+            continue
+        prev_ts = float(last_processed_signal_times.get(sig_strat, 0.0))
+        if sig_ts > prev_ts:
+            last_processed_signal_times[sig_strat] = sig_ts
+
+
+def is_signal_eligible_for_entry(
+    sig_strat: str,
+    signal: dict | None,
+    last_processed_signal_times: dict[str, float],
+    now_ts: float | None = None,
+) -> tuple[bool, str | None]:
+    """
+    Check whether a central signal for `sig_strat` is newer than the last
+    processed/discarded timestamp for that strategy and within the 60s freshness window.
+    """
+    if not isinstance(signal, dict) or signal.get("timestamp") is None:
+        return False, None
+    sig_ts = float(signal["timestamp"])
+    prev_ts = float(last_processed_signal_times.get(sig_strat, 0.0))
+    if sig_ts <= prev_ts:
+        return False, None
+    cur_ts = float(now_ts if now_ts is not None else time.time())
+    if cur_ts - sig_ts >= 60:
+        return False, "stale"
+    return True, None
+
+
 def _run_bot_logic(user_config: dict) -> None:
     user_id     = user_config.get("user_id")
     user_index  = user_config.get("index", "NIFTY")
-    user_strategy = user_config.get("strategy", "strategy_one")
+    user_strategy = normalize_strategy_selection(user_config.get("strategy", "strategy_two"))
+    enabled_strategies = get_enabled_strategies(user_strategy)
     user_mode   = user_config.get("mode", "default")
     trading_mode = normalize_trading_mode(user_config.get("trading_mode") or get_user_trading_mode(user_id))
     user_sl     = int(user_config.get("sl", 10))
@@ -1631,6 +1833,8 @@ def _run_bot_logic(user_config: dict) -> None:
         strat_display_name = "Strategy Two"
     elif user_strategy == "strategy_three":
         strat_display_name = "Strategy Three"
+    elif user_strategy == "strategy_two_and_three":
+        strat_display_name = "Strategy 2 + Strategy 3"
     else:
         strat_display_name = user_strategy
 
@@ -1674,7 +1878,10 @@ def _run_bot_logic(user_config: dict) -> None:
         add_log(user_id, f"[BOT] Started for user {user_id} ({trading_mode} MODE)")
         add_log(user_id, "[BOT] Waiting for market conditions...")
 
-    last_processed_signal_time = time.time()
+    startup_signal_ts = time.time()
+    last_processed_signal_times: dict[str, float] = {
+        s: startup_signal_ts for s in enabled_strategies
+    }
     trades_date          = datetime.datetime.now(config.TIMEZONE).date()
     trades_today         = get_trades_count_today(user_id)
     if trades_today > 0:
@@ -1725,9 +1932,16 @@ def _run_bot_logic(user_config: dict) -> None:
         with bot_lock:
             if user_id in running_bots:
                 synced_active = running_bots[user_id].get("active_trade")
+                closed_at_ts = running_bots[user_id].get("last_trade_closed_at")
                 if synced_active is None and active_trade is not None:
                     active_trade = None
                     clear_setup(user_id)
+                    discard_open_trade_signals(
+                        user_index,
+                        enabled_strategies,
+                        last_processed_signal_times,
+                        max_signal_ts=closed_at_ts,
+                    )
                 elif synced_active is not None:
                     active_trade = synced_active
 
@@ -1788,10 +2002,18 @@ def _run_bot_logic(user_config: dict) -> None:
                 if all_closed:
                     eod_squared_off = True
                     if active_trade is not None:
+                        closed_at_ts = time.time()
                         active_trade = None
                         with bot_lock:
                             if user_id in running_bots:
                                 running_bots[user_id]["active_trade"] = None
+                                running_bots[user_id]["last_trade_closed_at"] = closed_at_ts
+                        discard_open_trade_signals(
+                            user_index,
+                            enabled_strategies,
+                            last_processed_signal_times,
+                            max_signal_ts=closed_at_ts,
+                        )
                     add_log(user_id, "🛑 Trade Exited (EOD Square-off)")
                     clear_setup(user_id)
                 else:
@@ -1862,6 +2084,11 @@ def _run_bot_logic(user_config: dict) -> None:
 
         # ── Open trade monitoring ──────────────────────────────
         if active_trade is not None:
+            discard_open_trade_signals(
+                user_index,
+                enabled_strategies,
+                last_processed_signal_times,
+            )
             if active_trade.get("needs_emergency_flatten"):
                 add_log(user_id, f"🚨 Retrying emergency flatten for unprotected position {active_trade['opt_sym']}...")
                 opt_ltp_now = data_fetcher.get_ltp(user_id, "NFO", active_trade["opt_sym"], active_trade["opt_tok"])
@@ -1875,283 +2102,285 @@ def _run_bot_logic(user_config: dict) -> None:
                     broker_sync.reconcile_user_trades(user_id)
                     exit_outcome = True
                 if exit_outcome:
+                    closed_at_ts = time.time()
                     active_trade = None
                     with bot_lock:
                         if user_id in running_bots:
                             running_bots[user_id]["active_trade"] = None
+                            running_bots[user_id]["last_trade_closed_at"] = closed_at_ts
+                    discard_open_trade_signals(
+                        user_index,
+                        enabled_strategies,
+                        last_processed_signal_times,
+                        max_signal_ts=closed_at_ts,
+                    )
                     clear_setup(user_id)
                 else:
                     time.sleep(2)
                 continue
 
             trade_mode = normalize_trading_mode(active_trade.get("trading_mode") or trading_mode)
-            trade_strat = active_trade.get("strategy_name") or user_strategy
 
-            if trade_strat == "strategy_three":
-                # Strategy Three Index-based Exit monitoring (unchanged signal logic)
-                sig_dir = active_trade.get("signal_direction") or active_trade.get("opt_type") or "CE"
-                live_index_ltp = data_fetcher.MARKET_LTP_CACHE.get(user_index)
-                state = data_fetcher.STRATEGY_THREE_STATE[user_index][sig_dir]
-                current_sl = state["current_stoploss"]
+            # Common Index-Based Exit Monitoring (Index SL + Index Target + Post-Entry Intrabar High/Low)
+            # + Optional Independent Option Protective SL Monitoring (applies to Strategy 1, 2 & 3)
+            live_index_ltp = data_fetcher.MARKET_LTP_CACHE.get(user_index)
+            bar_info = data_fetcher.MARKET_BAR_CACHE.get(user_index)
+            idx_sl = active_trade.get("index_sl")
+            idx_tgt = active_trade.get("index_target")
 
-                if live_index_ltp is not None and current_sl is not None:
-                    trigger_exit = False
-                    exit_reason_log = ""
-                    if sig_dir == "CE":
-                        if live_index_ltp <= current_sl:
-                            trigger_exit = True
-                            exit_reason_log = f"Index crossed CALL SL ({live_index_ltp:.2f} <= {current_sl:.2f})"
-                    else:
-                        if live_index_ltp >= current_sl:
-                            trigger_exit = True
-                            exit_reason_log = f"Index crossed PUT SL ({live_index_ltp:.2f} >= {current_sl:.2f})"
-
-                    if trigger_exit:
-                        add_log(user_id, f"🛑 Stop Loss Hit! {exit_reason_log}. Placing market {active_trade.get('exit_side', 'SELL')} order...")
-                        opt_ltp_now = data_fetcher.get_ltp(user_id, "NFO", active_trade["opt_sym"], active_trade["opt_tok"])
-                        exit_outcome = _execute_exit_trade(
-                            user_id=user_id,
-                            active_trade=active_trade,
-                            reason="SL_HIT",
-                            fallback_ltp=float(opt_ltp_now) if opt_ltp_now else None,
-                        )
-                        if exit_outcome == "ALREADY_CLOSED":
-                            broker_sync.reconcile_user_trades(user_id)
-                            exit_outcome = True
-                        if exit_outcome:
-                            active_trade = None
-                            with bot_lock:
-                                if user_id in running_bots:
-                                    running_bots[user_id]["active_trade"] = None
-                            clear_setup(user_id)
-                            continue
-                if _check_and_handle_option_protective_sl(user_id, active_trade, trade_mode):
-                    active_trade = None
-                    with bot_lock:
-                        if user_id in running_bots:
-                            running_bots[user_id]["active_trade"] = None
-                    add_log(user_id, "🛑 Trade Exited")
-                    clear_setup(user_id)
-                    continue
-            else:
-                # Common Index-Based Exit Monitoring (Index SL + Index Target + Post-Entry Intrabar High/Low)
-                # + Optional Independent Option Protective SL Monitoring
-                live_index_ltp = data_fetcher.MARKET_LTP_CACHE.get(user_index)
-                bar_info = data_fetcher.MARKET_BAR_CACHE.get(user_index)
-                idx_sl = active_trade.get("index_sl")
-                idx_tgt = active_trade.get("index_target")
-
-                index_sl_hit, index_target_hit, live_idx = evaluate_index_exit_condition(
-                    active_trade, live_index_ltp, bar_info
+            index_sl_hit, index_target_hit, live_idx = evaluate_index_exit_condition(
+                active_trade, live_index_ltp, bar_info
+            )
+            if idx_sl is not None and idx_tgt is not None and (index_target_hit or index_sl_hit):
+                exit_reason = "INDEX_TARGET_HIT" if index_target_hit else "INDEX_SL_HIT"
+                emoji = "🎯" if index_target_hit else "🛑"
+                ref_val = float(live_idx) if live_idx is not None else 0.0
+                add_log(
+                    user_id,
+                    f"{emoji} {exit_reason}: {user_index} LTP/Bar={ref_val:.2f} "
+                    f"(SL={float(idx_sl):.2f}, Target={float(idx_tgt):.2f}). Closing option {active_trade['opt_sym']}...",
                 )
-                if idx_sl is not None and idx_tgt is not None and (index_target_hit or index_sl_hit):
-                    exit_reason = "INDEX_TARGET_HIT" if index_target_hit else "INDEX_SL_HIT"
-                    emoji = "🎯" if index_target_hit else "🛑"
-                    ref_val = float(live_idx) if live_idx is not None else 0.0
-                    add_log(
-                        user_id,
-                        f"{emoji} {exit_reason}: {user_index} LTP/Bar={ref_val:.2f} "
-                        f"(SL={float(idx_sl):.2f}, Target={float(idx_tgt):.2f}). Closing option {active_trade['opt_sym']}...",
-                    )
-                    opt_ltp_now = data_fetcher.get_ltp(user_id, "NFO", active_trade["opt_sym"], active_trade["opt_tok"])
-                    exit_outcome = _execute_exit_trade(
-                        user_id=user_id,
-                        active_trade=active_trade,
-                        reason=exit_reason,
-                        fallback_ltp=float(opt_ltp_now) if opt_ltp_now else None,
-                    )
-                    if exit_outcome == "ALREADY_CLOSED":
-                        broker_sync.reconcile_user_trades(user_id)
-                        exit_outcome = True
-                    if exit_outcome:
-                        active_trade = None
-                        with bot_lock:
-                            if user_id in running_bots:
-                                running_bots[user_id]["active_trade"] = None
-                        add_log(user_id, "🛑 Trade Exited")
-                        clear_setup(user_id)
-                    continue
-
-                if _check_and_handle_option_protective_sl(user_id, active_trade, trade_mode):
+                opt_ltp_now = data_fetcher.get_ltp(user_id, "NFO", active_trade["opt_sym"], active_trade["opt_tok"])
+                exit_outcome = _execute_exit_trade(
+                    user_id=user_id,
+                    active_trade=active_trade,
+                    reason=exit_reason,
+                    fallback_ltp=float(opt_ltp_now) if opt_ltp_now else None,
+                )
+                if exit_outcome == "ALREADY_CLOSED":
+                    broker_sync.reconcile_user_trades(user_id)
+                    exit_outcome = True
+                if exit_outcome:
+                    closed_at_ts = time.time()
                     active_trade = None
                     with bot_lock:
                         if user_id in running_bots:
                             running_bots[user_id]["active_trade"] = None
+                            running_bots[user_id]["last_trade_closed_at"] = closed_at_ts
+                    discard_open_trade_signals(
+                        user_index,
+                        enabled_strategies,
+                        last_processed_signal_times,
+                        max_signal_ts=closed_at_ts,
+                    )
                     add_log(user_id, "🛑 Trade Exited")
                     clear_setup(user_id)
-                    continue
+                continue
+
+            if _check_and_handle_option_protective_sl(user_id, active_trade, trade_mode):
+                closed_at_ts = time.time()
+                active_trade = None
+                with bot_lock:
+                    if user_id in running_bots:
+                        running_bots[user_id]["active_trade"] = None
+                        running_bots[user_id]["last_trade_closed_at"] = closed_at_ts
+                discard_open_trade_signals(
+                    user_index,
+                    enabled_strategies,
+                    last_processed_signal_times,
+                    max_signal_ts=closed_at_ts,
+                )
+                add_log(user_id, "🛑 Trade Exited")
+                clear_setup(user_id)
+                continue
 
             time.sleep(1)
             continue
 
-        # ── Entry phase (triggered by central signals) ─────────
+        # ── Entry phase (triggered by central signals across enabled strategies) ──
         if active_trade is None:
-            signal = data_fetcher.SHARED_SIGNALS.get(user_index, {}).get(user_strategy)
-            if user_strategy in ["strategy_one", "strategy_two"] and setup:
-                shared_setup = data_fetcher.SHARED_SETUPS.get(user_index, {}).get(user_strategy)
-                s_time_dt = setup['time']
-                setup_age = (ist_now.replace(tzinfo=None) - s_time_dt.replace(tzinfo=None)).total_seconds()
-                has_pending_signal = signal is not None and signal["timestamp"] > last_processed_signal_time
-                if (shared_setup is None and not has_pending_signal) or setup_age > 605:
-                    clear_setup(user_id)
-                    setup = None
-                    add_log(user_id, "♻️ Setup expired — trigger candle ended without breakdown")
-                elif time.time() - last_log_time > 300:
-                    add_log(user_id, f"🧠 Active Setup:\nWatching breakdown below {setup['low']:.2f}")
-                    add_log(user_id, "⏳ Monitoring price...")
+            for sig_strat in enabled_strategies:
+                signal = data_fetcher.SHARED_SIGNALS.get(user_index, {}).get(sig_strat)
+                if sig_strat in ("strategy_one", "strategy_two") and setup:
+                    shared_setup = data_fetcher.SHARED_SETUPS.get(user_index, {}).get(sig_strat)
+                    s_time_dt = setup['time']
+                    setup_age = (ist_now.replace(tzinfo=None) - s_time_dt.replace(tzinfo=None)).total_seconds()
+                    has_pending_signal = (
+                        signal is not None
+                        and signal.get("timestamp") is not None
+                        and float(signal["timestamp"]) > last_processed_signal_times.get(sig_strat, startup_signal_ts)
+                    )
+                    if (shared_setup is None and not has_pending_signal) or setup_age > 605:
+                        clear_setup(user_id)
+                        setup = None
+                        add_log(user_id, "♻️ Setup expired — trigger candle ended without breakdown")
+                    elif time.time() - last_log_time > 300:
+                        add_log(user_id, f"🧠 Active Setup:\nWatching breakdown below {setup['low']:.2f}")
+                        add_log(user_id, "⏳ Monitoring price...")
+                        last_log_time = time.time()
+                elif (time.time() - last_log_time > 300):
+                    fresh, fresh_reason = data_fetcher.is_market_data_fresh(user_index)
+                    if not fresh:
+                        add_log(user_id, f"⚠️ Market data stale ({fresh_reason}) — waiting for fresh candles...")
+                    else:
+                        add_log(user_id, f"⏳ Monitoring {strat_display_name} — waiting for next completed 5m candle...")
                     last_log_time = time.time()
-            elif user_strategy in ["strategy_one", "strategy_two"] and (time.time() - last_log_time > 300):
-                fresh, fresh_reason = data_fetcher.is_market_data_fresh(user_index)
-                if not fresh:
-                    add_log(user_id, f"⚠️ Market data stale ({fresh_reason}) — waiting for fresh candles...")
-                else:
-                    add_log(user_id, "⏳ Waiting for next completed 5m candle...")
-                last_log_time = time.time()
-            if signal is not None:
-                if signal["timestamp"] > last_processed_signal_time:
-                    ist_now = datetime.datetime.now(config.TIMEZONE)
-                    if not (datetime.time(10, 0) <= ist_now.time() < datetime.time(15, 0)):
-                        add_log(user_id, f"⚠️ Ignored signal at {ist_now.strftime('%H:%M:%S')} - outside 10:00 AM - 3:00 PM trading window.")
-                        last_processed_signal_time = signal["timestamp"]
+
+                sig_ok, sig_reason = is_signal_eligible_for_entry(
+                    sig_strat, signal, last_processed_signal_times
+                )
+                if not sig_ok:
+                    continue
+
+                ist_now = datetime.datetime.now(config.TIMEZONE)
+                if not (datetime.time(10, 0) <= ist_now.time() < datetime.time(15, 0)):
+                    add_log(user_id, f"⚠️ Ignored {sig_strat} signal at {ist_now.strftime('%H:%M:%S')} - outside 10:00 AM - 3:00 PM trading window.")
+                    last_processed_signal_times[sig_strat] = float(signal["timestamp"])
+                    continue
+
+                last_processed_signal_times[sig_strat] = float(signal["timestamp"])
+
+                # Always re-read latest user config values
+                trading_mode = normalize_trading_mode(user_config.get("trading_mode") or get_user_trading_mode(user_id))
+                risk_reward_ratio, _ = parse_risk_reward_ratio(user_config.get("risk_reward_ratio"))
+                sl_protection_mode = normalize_sl_protection_mode(user_config.get("sl_protection_mode"))
+                lot_size_used = order_manager.get_lot_size_for_symbol(user_index)
+                trade_qty = user_lots * lot_size_used
+
+                if sig_strat == "strategy_three":
+                    import strategy_three
+                    index_ltp = float(signal["entry_price"])
+                    sig_dir = str(signal.get("signal_type") or signal.get("direction") or "CE").upper()
+                    pat_high = float(signal["pattern_high"])
+                    pat_low = float(signal["pattern_low"])
+                    pat_name = signal.get("pattern_name") or "Pattern"
+
+                    sl_price, target_price, sl_points, target_points, s3_err = strategy_three.calculate_strategy_three_sl_and_target(
+                        signal_direction=sig_dir,
+                        entry_index_price=index_ltp,
+                        pattern_high=pat_high,
+                        pattern_low=pat_low,
+                        risk_reward_ratio=risk_reward_ratio,
+                    )
+                    if s3_err:
+                        add_log(user_id, f"⚠️ Strategy Three ({pat_name}) rejected: {s3_err}")
+                        clear_setup(user_id)
                         continue
 
-                    if time.time() - signal["timestamp"] < 60:
-                        last_processed_signal_time = signal["timestamp"]
+                    add_log(
+                        user_id,
+                        f"🔥 Strategy Three {pat_name} ({sig_dir}) breakout at {index_ltp:.2f} | "
+                        f"SL={sl_price:.2f} (1pt buffer) | Target={target_price:.2f} ({risk_reward_ratio})",
+                    )
+                    opt_tok, opt_sym, option_ltp, target_opt_type, sig_dir, expiry = resolve_option_for_mode(
+                        user_id, signal, user_index, trading_mode
+                    )
+                    s3_setup = {"high": pat_high, "low": pat_low, "candle_size": abs(pat_high - pat_low)}
+                    if opt_tok and option_ltp:
+                        new_trade = _execute_entry_trade(
+                            user_id=user_id,
+                            user_index=user_index,
+                            user_strategy="strategy_three",
+                            user_mode=user_mode,
+                            trading_mode=trading_mode,
+                            user_sl=user_sl,
+                            user_target=user_target,
+                            trade_qty=trade_qty,
+                            opt_tok=opt_tok,
+                            opt_sym=opt_sym,
+                            option_ltp=float(option_ltp),
+                            target_opt_type=target_opt_type,
+                            signal_direction=sig_dir,
+                            strat_entry_price=index_ltp,
+                            strat_sl_price=sl_price,
+                            strat_target_price=target_price,
+                            setup=s3_setup,
+                            place_broker_sl=(sl_protection_mode == "OPTION_SL_PROTECTION"),
+                            expiry=expiry,
+                            lots=user_lots,
+                            lot_size_used=lot_size_used,
+                            risk_reward_ratio=risk_reward_ratio,
+                            sl_protection_mode=sl_protection_mode,
+                            fallback_candle_range=abs(pat_high - pat_low),
+                        )
+                        if new_trade:
+                            active_trade = new_trade
+                            with bot_lock:
+                                if user_id in running_bots:
+                                    running_bots[user_id]["active_trade"] = active_trade
+                            add_log(user_id, "✅ Strategy Three Trade Entered")
+                            trades_today += 1
+                            clear_setup(user_id)
+                            break
+                        else:
+                            clear_setup(user_id)
+                    else:
+                        add_log(user_id, f"❌ No eligible {target_opt_type} option contract in ₹180–₹220 for Strategy Three — skipping trade")
+                        clear_setup(user_id)
+                else:
+                    setup = signal["setup"]
+                    index_ltp = signal["entry_price"]
+                    add_log(user_id, f"🔥 Breakdown triggered at {index_ltp:.2f} ({trading_mode} MODE)")
 
-                        # Always re-read latest user config values
-                        trading_mode = normalize_trading_mode(user_config.get("trading_mode") or get_user_trading_mode(user_id))
-                        risk_reward_ratio, _ = parse_risk_reward_ratio(user_config.get("risk_reward_ratio"))
-                        sl_protection_mode = normalize_sl_protection_mode(user_config.get("sl_protection_mode"))
-                        lot_size_used = order_manager.get_lot_size_for_symbol(user_index)
-                        trade_qty = user_lots * lot_size_used
+                    candle_range = setup["high"] - setup["low"]
+                    if candle_range <= 0:
+                        add_log(user_id, "⚠️ Warning: invalid candle range. Skipping.")
+                        clear_setup(user_id)
+                    else:
+                        entry_price = setup["low"]
+                        sl_price, target_price, sl_points, target_points = calculate_index_sl_and_target(
+                            user_strategy=sig_strat,
+                            setup=setup,
+                            entry_price=entry_price,
+                            risk_reward_ratio=risk_reward_ratio,
+                            signal_direction="PE",
+                        )
+                        add_log(
+                            user_id,
+                            f"📊 Strategy Signal Detected (INDEX): candle_range={candle_range:.2f} | "
+                            f"Entry={entry_price:.2f} | SL={sl_price:.2f} | Target={target_price:.2f} ({risk_reward_ratio})",
+                        )
 
-                        if user_strategy == "strategy_three":
-                            opt_tok, opt_sym, option_ltp, target_opt_type, sig_dir, expiry = resolve_option_for_mode(
-                                user_id, signal, user_index, trading_mode
+                        opt_tok, opt_sym, option_ltp, target_opt_type, sig_dir, expiry = resolve_option_for_mode(
+                            user_id, signal, user_index, trading_mode
+                        )
+                        logging.info(f"[COMMON OPTION] User={user_id} Mode={trading_mode} Token={opt_tok} Symbol={opt_sym} LTP={option_ltp} Expiry={expiry}")
+                        add_log(user_id, f"🔍 Instrument selected ({trading_mode}): tok={opt_tok} sym={opt_sym} ltp={option_ltp}")
+
+                        if opt_tok and option_ltp:
+                            new_trade = _execute_entry_trade(
+                                user_id=user_id,
+                                user_index=user_index,
+                                user_strategy=sig_strat,
+                                user_mode=user_mode,
+                                trading_mode=trading_mode,
+                                user_sl=user_sl,
+                                user_target=user_target,
+                                trade_qty=trade_qty,
+                                opt_tok=opt_tok,
+                                opt_sym=opt_sym,
+                                option_ltp=float(option_ltp),
+                                target_opt_type=target_opt_type,
+                                signal_direction=sig_dir,
+                                strat_entry_price=entry_price,
+                                strat_sl_price=sl_price,
+                                strat_target_price=target_price,
+                                setup=setup,
+                                place_broker_sl=(sl_protection_mode == "OPTION_SL_PROTECTION"),
+                                expiry=expiry,
+                                lots=user_lots,
+                                lot_size_used=lot_size_used,
+                                risk_reward_ratio=risk_reward_ratio,
+                                sl_protection_mode=sl_protection_mode,
+                                fallback_candle_range=candle_range,
                             )
-                            atm_strike = signal.get("atm_strike")
+                            if new_trade:
+                                active_trade = new_trade
+                                with bot_lock:
+                                    if user_id in running_bots:
+                                        running_bots[user_id]["active_trade"] = active_trade
+                                add_log(user_id, "✅ Trade Entered")
+                                trades_today += 1
+                                clear_setup(user_id)
+                                break
+                            else:
+                                clear_setup(user_id)
+                        else:
                             add_log(
                                 user_id,
-                                f"🔥 STRATEGY THREE {sig_dir} signal ({trading_mode}) for {user_index} ATM {atm_strike} | Option: {opt_sym}",
+                                f"❌ No eligible {target_opt_type} option contract found within ₹180–₹220 for {user_index} — trade skipped.",
                             )
-                            s3_candle_range = None
-                            if signal.get("setup_high") is not None and signal.get("setup_low") is not None:
-                                s3_candle_range = float(signal["setup_high"]) - float(signal["setup_low"])
-                            if opt_tok and option_ltp:
-                                new_trade = _execute_entry_trade(
-                                    user_id=user_id,
-                                    user_index=user_index,
-                                    user_strategy=user_strategy,
-                                    user_mode=user_mode,
-                                    trading_mode=trading_mode,
-                                    user_sl=user_sl,
-                                    user_target=user_target,
-                                    trade_qty=trade_qty,
-                                    opt_tok=opt_tok,
-                                    opt_sym=opt_sym,
-                                    option_ltp=float(option_ltp),
-                                    target_opt_type=target_opt_type,
-                                    signal_direction=sig_dir,
-                                    strat_entry_price=float(signal.get("entry_price") or option_ltp),
-                                    strat_sl_price=0.0,
-                                    strat_target_price=999999.0,
-                                    setup=None,
-                                    place_broker_sl=(sl_protection_mode == "OPTION_SL_PROTECTION"),
-                                    expiry=expiry,
-                                    lots=user_lots,
-                                    lot_size_used=lot_size_used,
-                                    risk_reward_ratio=risk_reward_ratio,
-                                    sl_protection_mode=sl_protection_mode,
-                                    fallback_candle_range=s3_candle_range,
-                                )
-                                if new_trade:
-                                    active_trade = new_trade
-                                    with bot_lock:
-                                        if user_id in running_bots:
-                                            running_bots[user_id]["active_trade"] = active_trade
-                                    add_log(user_id, "✅ Trade Entered")
-                                    trades_today += 1
-                                    clear_setup(user_id)
-                                else:
-                                    clear_setup(user_id)
-                                    data_fetcher.reset_strategy_three_state(user_index, sig_dir)
-                            else:
-                                add_log(user_id, "❌ No eligible option contract in ₹180–₹220 for Strategy Three — skipping trade")
-                                clear_setup(user_id)
-                                data_fetcher.reset_strategy_three_state(user_index, sig_dir)
-                        else:
-                            setup = signal["setup"]
-                            index_ltp = signal["entry_price"]
-                            add_log(user_id, f"🔥 Breakdown triggered at {index_ltp:.2f} ({trading_mode} MODE)")
-
-                            candle_range = setup["high"] - setup["low"]
-                            if candle_range <= 0:
-                                add_log(user_id, "⚠️ Warning: invalid candle range. Skipping.")
-                                clear_setup(user_id)
-                            else:
-                                entry_price = setup["low"]
-                                sl_price, target_price, sl_points, target_points = calculate_index_sl_and_target(
-                                    user_strategy=user_strategy,
-                                    setup=setup,
-                                    entry_price=entry_price,
-                                    risk_reward_ratio=risk_reward_ratio,
-                                    signal_direction="PE",
-                                )
-                                add_log(
-                                    user_id,
-                                    f"📊 Strategy Signal Detected (INDEX): candle_range={candle_range:.2f} | "
-                                    f"Entry={entry_price:.2f} | SL={sl_price:.2f} | Target={target_price:.2f} ({risk_reward_ratio})",
-                                )
-
-                                opt_tok, opt_sym, option_ltp, target_opt_type, sig_dir, expiry = resolve_option_for_mode(
-                                    user_id, signal, user_index, trading_mode
-                                )
-                                logging.info(f"[COMMON OPTION] User={user_id} Mode={trading_mode} Token={opt_tok} Symbol={opt_sym} LTP={option_ltp} Expiry={expiry}")
-                                add_log(user_id, f"🔍 Instrument selected ({trading_mode}): tok={opt_tok} sym={opt_sym} ltp={option_ltp}")
-
-                                if opt_tok and option_ltp:
-                                    new_trade = _execute_entry_trade(
-                                        user_id=user_id,
-                                        user_index=user_index,
-                                        user_strategy=user_strategy,
-                                        user_mode=user_mode,
-                                        trading_mode=trading_mode,
-                                        user_sl=user_sl,
-                                        user_target=user_target,
-                                        trade_qty=trade_qty,
-                                        opt_tok=opt_tok,
-                                        opt_sym=opt_sym,
-                                        option_ltp=float(option_ltp),
-                                        target_opt_type=target_opt_type,
-                                        signal_direction=sig_dir,
-                                        strat_entry_price=entry_price,
-                                        strat_sl_price=sl_price,
-                                        strat_target_price=target_price,
-                                        setup=setup,
-                                        place_broker_sl=(sl_protection_mode == "OPTION_SL_PROTECTION"),
-                                        expiry=expiry,
-                                        lots=user_lots,
-                                        lot_size_used=lot_size_used,
-                                        risk_reward_ratio=risk_reward_ratio,
-                                        sl_protection_mode=sl_protection_mode,
-                                        fallback_candle_range=candle_range,
-                                    )
-                                    if new_trade:
-                                        active_trade = new_trade
-                                        with bot_lock:
-                                            if user_id in running_bots:
-                                                running_bots[user_id]["active_trade"] = active_trade
-                                        add_log(user_id, "✅ Trade Entered")
-                                        trades_today += 1
-                                        clear_setup(user_id)
-                                    else:
-                                        clear_setup(user_id)
-                                else:
-                                    add_log(
-                                        user_id,
-                                        f"❌ No eligible {target_opt_type} option contract found within ₹180–₹220 for {user_index} — trade skipped.",
-                                    )
-                                    clear_setup(user_id)
+                            clear_setup(user_id)
 
         time.sleep(1)
 
