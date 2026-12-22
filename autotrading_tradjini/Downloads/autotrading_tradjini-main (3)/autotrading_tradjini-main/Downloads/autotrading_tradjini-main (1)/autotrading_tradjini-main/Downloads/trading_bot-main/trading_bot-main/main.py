@@ -695,10 +695,13 @@ def resolve_option_for_mode(
     signal: dict,
     index_name: str,
     trading_mode: str,
+    min_premium: float = 180.0,
+    max_premium: float = 220.0,
 ) -> tuple[str | None, str | None, float | None, str, str, str | None]:
     """
     Resolve the option contract based on trading_mode (BUYER vs SELLER) and select
-    the highest-premium contract strictly within ₹180–₹220 using live option prices.
+    the highest-premium contract strictly within [min_premium, max_premium] (default ₹180–₹220;
+    Strategy 3 uses ₹180–₹240) using live option prices.
 
     Buyer Mode:
       - Bullish ('CE') -> BUY CE (₹180–₹220)
@@ -728,8 +731,8 @@ def resolve_option_for_mode(
         index_ltp=float(index_ltp),
         index_name=index_name,
         option_type=target_opt_type,
-        min_premium=180.0,
-        max_premium=220.0,
+        min_premium=min_premium,
+        max_premium=max_premium,
     )
     return opt_tok, opt_sym, option_ltp, target_opt_type, signal_direction, expiry
 
@@ -2263,7 +2266,7 @@ def _run_bot_logic(user_config: dict) -> None:
                         f"SL={sl_price:.2f} (1pt buffer) | Target={target_price:.2f} ({risk_reward_ratio})",
                     )
                     opt_tok, opt_sym, option_ltp, target_opt_type, sig_dir, expiry = resolve_option_for_mode(
-                        user_id, signal, user_index, trading_mode
+                        user_id, signal, user_index, trading_mode, min_premium=180.0, max_premium=240.0
                     )
                     s3_setup = {"high": pat_high, "low": pat_low, "candle_size": abs(pat_high - pat_low)}
                     if opt_tok and option_ltp:
@@ -2305,7 +2308,7 @@ def _run_bot_logic(user_config: dict) -> None:
                         else:
                             clear_setup(user_id)
                     else:
-                        add_log(user_id, f"❌ No eligible {target_opt_type} option contract in ₹180–₹220 for Strategy Three — skipping trade")
+                        add_log(user_id, f"❌ No eligible {target_opt_type} option contract in ₹180–₹240 for Strategy Three — skipping trade")
                         clear_setup(user_id)
                 else:
                     setup = signal["setup"]

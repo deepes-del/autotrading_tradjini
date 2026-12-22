@@ -344,6 +344,7 @@ async function startBot(uid) {
 }
 
 async function stopBot(uid) {
+  if (!confirm(`Stop bot and disconnect broker session for ${uid}?`)) return;
   const d = await postAdmin('/admin/stop-bot', {user_id: uid});
   showToast(d.status || d.info || d.error, d.error ? '#ef4444' : '#10b981');
   fetchUsers();
