@@ -10,6 +10,7 @@ import csv
 import datetime
 import io
 import logging
+import re
 import threading
 import time
 import uuid
@@ -205,12 +206,44 @@ def refresh_instrument_master(force: bool = False) -> bool:
 
 
 def clean_val(val) -> str:
-    if pd.isna(val):
+    if val is None:
+        return ""
+    if hasattr(pd, "isna") and pd.isna(val):
         return ""
     val_str = str(val).strip()
     if val_str.lower() in ("nan", "null", "none"):
         return ""
     return val_str
+
+
+def _classify_index_symbol(row, trad_sym: str = "", search_text: str = "") -> str | None:
+    """
+    Strictly classify an NFO instrument row as 'NIFTY' or 'BANKNIFTY'.
+    Prevents unrelated indices/stocks (e.g. NIFTYNXT50, NIFTYIT, or stocks with 'NIFTY' in dispName)
+    from being misclassified as NIFTY and poisoning lot_size or strike selection.
+    """
+    raw_sym = clean_val(row.get("symbol")).upper() if hasattr(row, "get") else ""
+    if raw_sym:
+        if raw_sym in ("NIFTY", "BANKNIFTY"):
+            return raw_sym
+        return None
+
+    trad_up = (trad_sym or "").strip().upper()
+    if trad_up:
+        if re.match(r"^BANKNIFTY(?=\d|\s|-|$)", trad_up):
+            return "BANKNIFTY"
+        if re.match(r"^NIFTY(?=\d|\s|-|$)", trad_up):
+            return "NIFTY"
+        return None
+
+    st_up = (search_text or "").upper()
+    if re.search(r"\bBANKNIFTY\b", st_up):
+        return "BANKNIFTY"
+    if re.search(r"\bNIFTY\b", st_up) and not any(
+        x in st_up for x in ("FINNIFTY", "MIDCPNIFTY", "BANKFINIFTY", "NIFTYNXT50", "NIFTYIT")
+    ):
+        return "NIFTY"
+    return None
 
 
 def _build_instrument_records(df: pd.DataFrame, today: datetime.date) -> list[dict]:
@@ -235,15 +268,10 @@ def _build_instrument_records(df: pd.DataFrame, today: datetime.date) -> list[di
         if opt_type not in ("CE", "PE"):
             continue
 
-        # Classify underlying
-        if "BANKNIFTY" in search_text:
-            symbol = "BANKNIFTY"
-        elif "NIFTY" in search_text and not any(
-            x in search_text for x in ("FINNIFTY", "MIDCPNIFTY", "BANKFINIFTY")
-        ):
-            symbol = "NIFTY"
-        else:
-            continue  # not interested in FINNIFTY, MIDCPNIFTY, etc.
+        # Classify underlying strictly
+        symbol = _classify_index_symbol(row, trad_sym=trad_sym, search_text=search_text)
+        if not symbol:
+            continue  # not NIFTY or BANKNIFTY
 
         # Parse expiry — skip expired contracts
         try:
@@ -390,13 +418,8 @@ def build_instrument_map(force: bool = False) -> bool:
             if opt_type not in ("CE", "PE"):
                 continue
 
-            if "BANKNIFTY" in search_txt:
-                symbol = "BANKNIFTY"
-            elif "NIFTY" in search_txt and not any(
-                x in search_txt for x in ("FINNIFTY", "MIDCPNIFTY", "BANKFINIFTY")
-            ):
-                symbol = "NIFTY"
-            else:
+            symbol = _classify_index_symbol(row, trad_sym=trad_sym, search_text=search_txt)
+            if not symbol:
                 continue
 
             expiry_dt = pd.to_datetime(expiry_raw, errors="coerce")
@@ -444,17 +467,21 @@ def build_instrument_map(force: bool = False) -> bool:
         sym_nearest_expiry = sym_expiries[0]
         
         sym_expiry_records = [r for r in sym_records if r["expiry"] == sym_nearest_expiry]
+        lot_counts: dict[int, int] = {}
         for r in sym_expiry_records:
             key = f"{r['symbol']}_{int(r['strike'])}_{r['option_type']}"
+            ls_val = int(r.get("lot_size") or 0)
             new_map[key] = {
                 "token":    r["sym_id"],
                 "symbol":   r["trad_symbol"],
                 "expiry":   r["expiry"],
-                "lot_size": r.get("lot_size", 0),
+                "lot_size": ls_val,
             }
-            if r.get("lot_size", 0) > 0:
-                _LOT_SIZE_CACHE[sym] = int(r["lot_size"])
+            if 0 < ls_val <= 500:
+                lot_counts[ls_val] = lot_counts.get(ls_val, 0) + 1
             count += 1
+        if lot_counts:
+            _LOT_SIZE_CACHE[sym] = max(lot_counts.items(), key=lambda kv: kv[1])[0]
         logging.info(f"[INSTRUMENT CACHE] Loaded {len(sym_expiry_records)} contracts for {sym} (nearest expiry: {sym_nearest_expiry})")
 
     # 7. Atomic swap
@@ -510,13 +537,8 @@ def _build_instrument_records_for_db(df: pd.DataFrame, today: datetime.date) -> 
         if opt_type not in ("CE", "PE"):
             continue
 
-        if "BANKNIFTY" in search_text:
-            symbol = "BANKNIFTY"
-        elif "NIFTY" in search_text and not any(
-            x in search_text for x in ("FINNIFTY", "MIDCPNIFTY", "BANKFINIFTY")
-        ):
-            symbol = "NIFTY"
-        else:
+        symbol = _classify_index_symbol(row, trad_sym=trad_sym, search_text=search_text)
+        if not symbol:
             continue
 
         try:
@@ -1631,13 +1653,18 @@ def get_lot_size_for_symbol(index_name: str, sym_id: str | None = None) -> int:
                     _LOT_SIZE_CACHE[idx] = ls
                     return ls
         prefix = f"{idx}_"
+        lot_counts: dict[int, int] = {}
         for key, entry in instrument_map.items():
-            if key.startswith(prefix) and int(entry.get("lot_size") or 0) > 0:
-                ls = int(entry["lot_size"])
-                _LOT_SIZE_CACHE[idx] = ls
-                return ls
+            if key.startswith(prefix):
+                ls_val = int(entry.get("lot_size") or 0)
+                if 0 < ls_val <= 500:
+                    lot_counts[ls_val] = lot_counts.get(ls_val, 0) + 1
+        if lot_counts:
+            ls = max(lot_counts.items(), key=lambda kv: kv[1])[0]
+            _LOT_SIZE_CACHE[idx] = ls
+            return ls
         cached = _LOT_SIZE_CACHE.get(idx)
-        if cached and cached > 0:
+        if cached and 0 < cached <= 500:
             return cached
 
     try:
@@ -1648,14 +1675,20 @@ def get_lot_size_for_symbol(index_name: str, sym_id: str | None = None) -> int:
             .eq("symbol", idx)
             .gt("lot_size", 0)
             .order("updated_date", desc=True)
-            .limit(1)
+            .limit(50)
             .execute()
         )
-        if res and res.data and int(res.data[0].get("lot_size") or 0) > 0:
-            ls = int(res.data[0]["lot_size"])
-            with instrument_map_lock:
-                _LOT_SIZE_CACHE[idx] = ls
-            return ls
+        if res and res.data:
+            db_counts: dict[int, int] = {}
+            for r in res.data:
+                ls_val = int(r.get("lot_size") or 0)
+                if 0 < ls_val <= 500:
+                    db_counts[ls_val] = db_counts.get(ls_val, 0) + 1
+            if db_counts:
+                ls = max(db_counts.items(), key=lambda kv: kv[1])[0]
+                with instrument_map_lock:
+                    _LOT_SIZE_CACHE[idx] = ls
+                return ls
     except Exception as exc:
         logging.warning(f"[LOT SIZE] Supabase lookup failed for {idx}: {exc}")
 
