@@ -1437,10 +1437,19 @@ def get_broker_positions(user_id: str) -> dict:
     """
     Fetch actual broker positions via GET /api/oms/positions.
     Returns {"ok": bool, "positions": list[dict], "auth_error": bool, "error": str | None}.
-    NEVER returns ok=True if the API request failed.
+    Distinguishes Tradejini HTTP 200 {"s":"error","msg":"No Data Available"} (empty position book)
+    from genuine broker API failures, and NEVER returns ok=True on HTTP/network/auth failure.
     """
     res = _request_strict("GET", "/api/oms/positions", user_id, timeout=15)
     if not res["ok"]:
+        err_low = str(res.get("error") or "").strip().lower()
+        if (
+            res.get("status_code") == 200
+            and not res.get("auth_error")
+            and "no data available" in err_low
+        ):
+            logging.info(f"[POSITIONS EMPTY] user={user_id}: Tradejini returned 'No Data Available' (0 open positions)")
+            return {"ok": True, "positions": [], "auth_error": False, "error": None}
         return {
             "ok": False,
             "positions": [],

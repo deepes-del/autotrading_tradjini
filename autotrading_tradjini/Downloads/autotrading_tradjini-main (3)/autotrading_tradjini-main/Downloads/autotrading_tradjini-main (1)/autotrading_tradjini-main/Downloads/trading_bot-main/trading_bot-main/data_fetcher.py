@@ -408,26 +408,87 @@ def _fetch_index_ltp_broker(index_name: str) -> float | None:
             response = requests.get(
                 url, headers=_headers(user_id), params=params, timeout=5
             )
-            if response.status_code == 200:
-                res = response.json()
-                bars = res.get("d", {}).get("bars", [])
-                if bars:
-                    last_bar = bars[-1]
-                    raw_ts = float(last_bar[0]) if len(last_bar) > 0 and last_bar[0] is not None else float(now_ts)
-                    bar_ts = raw_ts / 1000.0 if raw_ts > 1e11 else raw_ts
-                    close_px = float(last_bar[4])
-                    high_px = float(last_bar[2]) if len(last_bar) > 2 and last_bar[2] is not None else close_px
-                    low_px = float(last_bar[3]) if len(last_bar) > 3 and last_bar[3] is not None else close_px
+            status_code = getattr(response, "status_code", None)
+            if status_code == 200:
+                try:
+                    res = response.json()
+                except Exception as json_exc:
+                    logging.warning(
+                        f"[INDEX LTP DIAGNOSTIC] status=200 user={user_id} token={token} "
+                        f"invalid_json={json_exc}"
+                    )
                     with market_cache_lock:
-                        MARKET_BAR_CACHE[idx] = {
-                            "close": close_px,
-                            "high": high_px,
-                            "low": low_px,
-                            "bar_ts": bar_ts,
-                            "updated_at": time.time(),
-                        }
-                    return close_px
+                        MARKET_DATA_HEALTH[idx]["last_error"] = f"Invalid JSON response: {json_exc}"
+                    res = None
+
+                if isinstance(res, dict):
+                    resp_s = res.get("s")
+                    resp_msg = res.get("msg") or res.get("message") or res.get("errmsg") or ""
+                    d_obj = res.get("d") if isinstance(res.get("d"), dict) else {}
+                    bars = d_obj.get("bars", []) if isinstance(d_obj, dict) else []
+                    bars_count = len(bars) if isinstance(bars, list) else 0
+
+                    if str(resp_s or "").lower() == "error":
+                        logging.warning(
+                            f"[INDEX LTP DIAGNOSTIC] status=200 user={user_id} token={token} "
+                            f"s={resp_s} msg={resp_msg!r} bars={bars_count}"
+                        )
+                        with market_cache_lock:
+                            MARKET_DATA_HEALTH[idx]["last_error"] = f"Broker s=error: {resp_msg or 'Unknown'}"
+                    elif bars_count > 0:
+                        last_bar = bars[-1]
+                        try:
+                            raw_ts = float(last_bar[0]) if len(last_bar) > 0 and last_bar[0] is not None else float(now_ts)
+                            bar_ts = raw_ts / 1000.0 if raw_ts > 1e11 else raw_ts
+                            close_px = float(last_bar[4])
+                            if close_px <= 0:
+                                raise ValueError(f"non-positive LTP {close_px}")
+                            high_px = float(last_bar[2]) if len(last_bar) > 2 and last_bar[2] is not None else close_px
+                            low_px = float(last_bar[3]) if len(last_bar) > 3 and last_bar[3] is not None else close_px
+                        except (ValueError, TypeError, IndexError) as parse_exc:
+                            logging.warning(
+                                f"[INDEX LTP DIAGNOSTIC] status=200 user={user_id} token={token} "
+                                f"s={resp_s} bars={bars_count} invalid_ltp={parse_exc}"
+                            )
+                            with market_cache_lock:
+                                MARKET_DATA_HEALTH[idx]["last_error"] = f"Invalid LTP bar: {parse_exc}"
+                        else:
+                            with market_cache_lock:
+                                MARKET_BAR_CACHE[idx] = {
+                                    "close": close_px,
+                                    "high": high_px,
+                                    "low": low_px,
+                                    "bar_ts": bar_ts,
+                                    "updated_at": time.time(),
+                                }
+                                has_setup = bool(
+                                    SHARED_SETUPS.get(idx, {}).get("strategy_two")
+                                    or SHARED_SETUPS.get(idx, {}).get("strategy_three")
+                                )
+                            if has_setup:
+                                logging.info(
+                                    f"[LTP_RECEIVED] index={idx} user={user_id} token={token} "
+                                    f"status=200 s={resp_s} bars={bars_count} ltp={close_px:.2f}"
+                                )
+                            return close_px
+                    else:
+                        logging.warning(
+                            f"[INDEX LTP DIAGNOSTIC] status=200 user={user_id} token={token} "
+                            f"s={resp_s} msg={resp_msg!r} bars=0"
+                        )
+                        with market_cache_lock:
+                            MARKET_DATA_HEALTH[idx]["last_error"] = f"Empty bars (s={resp_s}, msg={resp_msg})"
+                elif res is not None:
+                    logging.warning(
+                        f"[INDEX LTP DIAGNOSTIC] status=200 user={user_id} token={token} "
+                        f"unexpected_payload_type={type(res).__name__}"
+                    )
+                    with market_cache_lock:
+                        MARKET_DATA_HEALTH[idx]["last_error"] = "Unexpected JSON payload type"
             elif _is_auth_error(response):
+                logging.warning(
+                    f"[INDEX LTP DIAGNOSTIC] status={status_code} user={user_id} token={token} auth_error=True"
+                )
                 logging.warning(f"[SESSION EXPIRED] User: {user_id} in index broker LTP fetch")
                 from session_manager import attempt_broker_auto_login
                 if attempt_broker_auto_login(user_id):
@@ -435,8 +496,11 @@ def _fetch_index_ltp_broker(index_name: str) -> float | None:
                         url, headers=_headers(user_id), params=params, timeout=5
                     )
                     if response.status_code == 200:
-                        res = response.json()
-                        bars = res.get("d", {}).get("bars", [])
+                        try:
+                            res = response.json()
+                        except Exception:
+                            res = None
+                        bars = res.get("d", {}).get("bars", []) if isinstance(res, dict) and isinstance(res.get("d"), dict) else []
                         if bars:
                             last_bar = bars[-1]
                             raw_ts = float(last_bar[0]) if len(last_bar) > 0 and last_bar[0] is not None else float(now_ts)
@@ -452,13 +516,28 @@ def _fetch_index_ltp_broker(index_name: str) -> float | None:
                                     "bar_ts": bar_ts,
                                     "updated_at": time.time(),
                                 }
+                            logging.info(
+                                f"[LTP_RECEIVED] index={idx} user={user_id} token={token} "
+                                f"status=200 bars={len(bars)} ltp={close_px:.2f} (after re-login)"
+                            )
                             return close_px
+                with market_cache_lock:
+                    MARKET_DATA_HEALTH[idx]["last_error"] = f"HTTP {status_code} auth failure"
                 _handle_401(user_id, url)
                 break
             else:
-                logging.warning(f"[INDEX LTP FETCH] Status={response.status_code} index={idx} token={token}")
+                body_snip = (getattr(response, "text", "") or "")[:160]
+                logging.warning(
+                    f"[INDEX LTP DIAGNOSTIC] status={status_code} user={user_id} token={token} body={body_snip!r}"
+                )
+                with market_cache_lock:
+                    MARKET_DATA_HEALTH[idx]["last_error"] = f"HTTP {status_code}"
         except Exception as e:
-            logging.warning(f"[INDEX LTP EXCEPTION] index={idx} token={token} attempt={attempt + 1}/2: {e}")
+            logging.warning(
+                f"[INDEX LTP DIAGNOSTIC] user={user_id} token={token} attempt={attempt + 1}/2 exception={e}"
+            )
+            with market_cache_lock:
+                MARKET_DATA_HEALTH[idx]["last_error"] = f"Exception: {e}"
 
         if attempt == 0:
             time.sleep(0.3)
@@ -493,6 +572,7 @@ def _poll_active_index_ltp_once() -> None:
             continue
         live_ltp = _fetch_index_ltp_broker(index_name)
         poll_ts = time.time()
+        should_check_s2 = False
         with market_cache_lock:
             if live_ltp is not None:
                 MARKET_LTP_CACHE[index_name] = float(live_ltp)
@@ -500,6 +580,7 @@ def _poll_active_index_ltp_once() -> None:
                 MARKET_DATA_HEALTH[index_name]["last_success_ts"] = poll_ts
                 MARKET_DATA_HEALTH[index_name]["consecutive_failures"] = 0
                 MARKET_DATA_HEALTH[index_name]["last_error"] = None
+                should_check_s2 = SHARED_SETUPS.get(index_name, {}).get("strategy_two") is not None
 
                 # Immediate 2-second intrabar breakout evaluation for Strategy Three
                 s3_state = STRATEGY_THREE_STATE.get(index_name)
@@ -525,12 +606,28 @@ def _poll_active_index_ltp_once() -> None:
                         SHARED_SETUPS[index_name]["strategy_three"] = None
             else:
                 MARKET_DATA_HEALTH[index_name]["consecutive_failures"] += 1
-                MARKET_DATA_HEALTH[index_name]["last_error"] = "Tradejini index LTP unavailable"
+                if not MARKET_DATA_HEALTH[index_name].get("last_error"):
+                    MARKET_DATA_HEALTH[index_name]["last_error"] = "Tradejini index LTP unavailable"
                 fails = MARKET_DATA_HEALTH[index_name]["consecutive_failures"]
                 if fails == 3 or (fails > 3 and fails % 15 == 0):
                     logging.warning(
-                        f"[INDEX LTP STALE] {index_name} broker LTP failed {fails} consecutive times."
+                        f"[INDEX LTP STALE] {index_name} broker LTP failed {fails} consecutive times "
+                        f"(reason={MARKET_DATA_HEALTH[index_name].get('last_error')})."
                     )
+
+        if should_check_s2 and live_ltp is not None:
+            _update_shared_setup_and_signals(
+                index_name,
+                "strategy_two",
+                None,
+                None,
+                None,
+                None,
+                None,
+                float(live_ltp),
+                {"NIFTY": {"strategy_two": None}, "BANKNIFTY": {"strategy_two": None}},
+                is_new_candle=False,
+            )
 
 
 def _index_ltp_engine_loop() -> None:
@@ -548,20 +645,18 @@ def _index_ltp_engine_loop() -> None:
 
 def _fetch_index_ltp_with_fallback(index_name: str, ticker: str) -> float | None:
     """
-    Fetch real-time index LTP from Tradejini first; only fall back to yfinance 1m
-    when Tradejini returns None.
+    Reuse fresh cached broker LTP from the 2s engine to avoid duplicate Tradejini calls;
+    only call _fetch_index_ltp_broker if cache is missing or older than 10s.
+    Never returns delayed yfinance prices as an authoritative live execution trigger.
     """
-    live_ltp = _fetch_index_ltp_broker(index_name)
-    if live_ltp is not None:
-        return live_ltp
+    idx = (index_name or "").upper().strip()
+    with market_cache_lock:
+        cached_ltp = MARKET_LTP_CACHE.get(idx)
+        last_ltp_ts = float(MARKET_DATA_HEALTH.get(idx, {}).get("last_ltp_ts") or 0.0)
+    if cached_ltp is not None and last_ltp_ts > 0 and (time.time() - last_ltp_ts) < 10.0:
+        return float(cached_ltp)
 
-    df_1m = safe_yf_download(ticker, interval="1m", period="5d")
-    if df_1m is not None and not df_1m.empty:
-        if isinstance(df_1m.columns, pd.MultiIndex):
-            df_1m.columns = df_1m.columns.get_level_values(0)
-        if "Close" in df_1m.columns and not df_1m["Close"].dropna().empty:
-            return float(df_1m["Close"].dropna().iloc[-1])
-    return None
+    return _fetch_index_ltp_broker(idx)
 
 
 def _append_new_5m_candles(current_df: pd.DataFrame, new_candles: pd.DataFrame) -> pd.DataFrame:
@@ -741,8 +836,6 @@ def _market_data_engine_loop():
                     if live_ltp is not None:
                         MARKET_LTP_CACHE[index_name] = live_ltp
                         MARKET_DATA_HEALTH[index_name]["last_ltp_ts"] = now_epoch
-                    elif MARKET_LTP_CACHE[index_name] is None and current_df is not None and not current_df.empty:
-                        MARKET_LTP_CACHE[index_name] = float(current_df['close'].iloc[-1])
 
                     if fetch_succeeded:
                         MARKET_DATA_HEALTH[index_name]["last_success_ts"] = now_epoch
@@ -907,13 +1000,20 @@ def _update_shared_setup_and_signals(
                 setup = None
 
         if setup and live_ltp is not None:
+            if strategy == "strategy_two":
+                logging.info(
+                    f"[STRATEGY_TWO_BREAKDOWN_CHECK] index={index_name} ltp={live_ltp:.2f} setup_low={setup['low']:.2f}"
+                )
             if live_ltp < setup['low']:
                 data_fresh, fresh_reason = is_market_data_fresh(index_name)
                 if not data_fresh:
                     logging.warning(f"[STALE DATA PROTECTION] Blocked {index_name} {strategy} entry signal: {fresh_reason}")
                     return
 
-                logging.info(f"[MARKET ENGINE] Breakdown triggered for {index_name} {strategy} at {live_ltp:.2f}")
+                logging.info(
+                    f"[BREAKDOWN_CONFIRMED] index={index_name} strategy={strategy} "
+                    f"ltp={live_ltp:.2f} < setup_low={setup['low']:.2f}"
+                )
 
                 # Do NOT make blocking broker/Supabase HTTP calls while holding market_cache_lock;
                 # per-user option selection (₹180–₹220) runs in main.resolve_option_for_mode.
@@ -929,8 +1029,12 @@ def _update_shared_setup_and_signals(
                     "option_ltp": None,
                     "options": {},
                 }
-                # Clear the setup once triggered
+                # Clear the setup once triggered so at most one signal is generated per setup
                 SHARED_SETUPS[index_name][strategy] = None
+                logging.info(
+                    f"[ENTRY_SIGNAL_CREATED] index={index_name} strategy={strategy} "
+                    f"entry_price={live_ltp:.2f} setup_low={setup['low']:.2f}"
+                )
 
 
 def safe_yf_download(

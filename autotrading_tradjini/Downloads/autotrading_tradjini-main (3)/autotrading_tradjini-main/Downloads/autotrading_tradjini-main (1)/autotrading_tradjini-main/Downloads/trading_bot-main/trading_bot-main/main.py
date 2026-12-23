@@ -849,13 +849,14 @@ def _execute_entry_trade(
     fresh, fresh_reason = data_fetcher.is_market_data_fresh(user_index)
     if not fresh:
         add_log(user_id, f"⚠️ Entry blocked — stale market data: {fresh_reason}")
-        logging.warning(f"[ENTRY BLOCKED STALE] user={user_id} {fresh_reason}")
+        logging.warning(f"[ENTRY_VALIDATION] REJECTED user={user_id} strat={user_strategy} reason=stale_data ({fresh_reason})")
         return None
 
     # 2. Quantity validation
     qty_ok, valid_qty, qty_err = order_manager.validate_order_quantity(user_index, trade_qty, opt_tok)
     if not qty_ok:
         add_log(user_id, f"❌ Quantity validation failed: {qty_err}")
+        logging.warning(f"[ENTRY_VALIDATION] REJECTED user={user_id} strat={user_strategy} reason=qty_validation ({qty_err})")
         log_error(user_id, "QTY_VALIDATION_FAILED", qty_err, severity="ERROR")
         return None
 
@@ -863,7 +864,7 @@ def _execute_entry_trade(
     dup_open, dup_reason = _has_open_position_at_broker(user_id, opt_tok, opt_sym)
     if dup_open:
         add_log(user_id, f"⚠️ Entry skipped to prevent duplicate trade: {dup_reason}")
-        logging.warning(f"[ENTRY BLOCKED DUPLICATE] user={user_id} {dup_reason}")
+        logging.warning(f"[ENTRY_VALIDATION] REJECTED user={user_id} strat={user_strategy} reason=duplicate_position ({dup_reason})")
         return None
 
     # 4. Seller Margin & Available-Funds validation
@@ -880,6 +881,7 @@ def _execute_entry_trade(
         if not margin_res.get("sufficient"):
             reason = margin_res.get("reason") or "Insufficient margin for Seller order"
             add_log(user_id, f"🚫 Seller order blocked — {reason}")
+            logging.warning(f"[ENTRY_VALIDATION] REJECTED user={user_id} strat={user_strategy} reason=margin_insufficient ({reason})")
             log_error(user_id, "MARGIN_INSUFFICIENT", reason, raw=margin_res.get("raw"), severity="ERROR")
             return None
         if margin_res.get("required_margin") is not None:
@@ -888,6 +890,11 @@ def _execute_entry_trade(
                 f"✅ Margin verified: Required ₹{margin_res['required_margin']:.2f} | "
                 f"Available ₹{(margin_res.get('available_margin') or 0.0):.2f}",
             )
+
+    logging.info(
+        f"[ENTRY_VALIDATION] PASSED user={user_id} strat={user_strategy} sym={opt_sym} "
+        f"mode={mode} qty={valid_qty}"
+    )
 
     # 5. Store Strategy Signal
     strat_id = store_strategy_trade(
@@ -983,6 +990,10 @@ def _execute_entry_under_lock(
         except Exception:
             baseline_net_qty = None
 
+        logging.info(
+            f"[ORDER_SUBMISSION_STARTED] user={user_id} strat={user_strategy} side={entry_side} "
+            f"sym={opt_sym} token={opt_tok} qty={valid_qty}"
+        )
         if mode == "SELLER":
             entry_res = order_manager.place_sell_entry_order(user_id, opt_tok, opt_sym, valid_qty)
         else:
@@ -992,11 +1003,15 @@ def _execute_entry_under_lock(
             err_msg = entry_res.get("message", "Unknown broker error")
             err_type = "ORDER_UNCERTAIN" if entry_res.get("uncertain") else "ORDER_FAILED"
             add_log(user_id, f"❌ {entry_side} order failed: {err_msg}")
-            logging.error(f"[{entry_side} FAIL] user={user_id} | msg={err_msg} | raw={entry_res.get('raw')}")
+            logging.error(f"[ORDER_REJECTED] user={user_id} side={entry_side} sym={opt_sym} reason={err_msg} | raw={entry_res.get('raw')}")
             log_error(user_id, err_type, err_msg, raw=entry_res.get("raw"), severity="ERROR")
             return None
 
         entry_order_id = entry_res["order_id"]
+        logging.info(
+            f"[ORDER_SUBMITTED] user={user_id} strat={user_strategy} side={entry_side} "
+            f"sym={opt_sym} order_id={entry_order_id} qty={valid_qty}"
+        )
         exec_info = order_manager.wait_and_get_order_execution(
             user_id=user_id,
             order_id=entry_order_id,
@@ -1006,7 +1021,7 @@ def _execute_entry_under_lock(
         if exec_info["is_rejected"] or exec_info["filled_qty"] <= 0:
             msg = f"Order {entry_order_id} not executed. Status: {exec_info['status']}"
             add_log(user_id, f"❌ {msg}")
-            logging.error(f"[{entry_side} NOT FILLED] user={user_id} | {msg}")
+            logging.error(f"[ORDER_REJECTED] user={user_id} order_id={entry_order_id} reason={msg}")
             log_error(user_id, "ORDER_NOT_FILLED", msg, raw=exec_info.get("order"), severity="ERROR")
             return None
 
@@ -2271,9 +2286,11 @@ def _run_bot_logic(user_config: dict) -> None:
                         f"🔥 Strategy Three {pat_name} ({sig_dir}) breakout at {index_ltp:.2f} | "
                         f"SL={sl_price:.2f} (1pt buffer) | Target={target_price:.2f} ({risk_reward_ratio})",
                     )
+                    logging.info(f"[OPTION_SELECTION_STARTED] user={user_id} index={user_index} strat=strategy_three mode={trading_mode}")
                     opt_tok, opt_sym, option_ltp, target_opt_type, sig_dir, expiry = resolve_option_for_mode(
                         user_id, signal, user_index, trading_mode, min_premium=180.0, max_premium=240.0
                     )
+                    logging.info(f"[OPTION_SELECTED] User={user_id} Mode={trading_mode} Token={opt_tok} Symbol={opt_sym} LTP={option_ltp} Expiry={expiry}")
                     s3_setup = {"high": pat_high, "low": pat_low, "candle_size": abs(pat_high - pat_low)}
                     if opt_tok and option_ltp:
                         new_trade = _execute_entry_trade(
@@ -2340,10 +2357,11 @@ def _run_bot_logic(user_config: dict) -> None:
                             f"Entry={entry_price:.2f} | SL={sl_price:.2f} | Target={target_price:.2f} ({risk_reward_ratio})",
                         )
 
+                        logging.info(f"[OPTION_SELECTION_STARTED] user={user_id} index={user_index} strat={sig_strat} mode={trading_mode}")
                         opt_tok, opt_sym, option_ltp, target_opt_type, sig_dir, expiry = resolve_option_for_mode(
                             user_id, signal, user_index, trading_mode
                         )
-                        logging.info(f"[COMMON OPTION] User={user_id} Mode={trading_mode} Token={opt_tok} Symbol={opt_sym} LTP={option_ltp} Expiry={expiry}")
+                        logging.info(f"[OPTION_SELECTED] User={user_id} Mode={trading_mode} Token={opt_tok} Symbol={opt_sym} LTP={option_ltp} Expiry={expiry}")
                         add_log(user_id, f"🔍 Instrument selected ({trading_mode}): tok={opt_tok} sym={opt_sym} ltp={option_ltp}")
 
                         if opt_tok and option_ltp:
