@@ -14,3 +14,6 @@ INDEX              = "NIFTY"
 LOT_SIZE           = 65
 MAX_TRADES_PER_DAY = 5
 TIMEZONE           = pytz.timezone('Asia/Kolkata')
+LIVE_LTP_MAX_AGE_SECONDS = 5.0
+OPTION_MIN_PREMIUM = 180.0
+OPTION_MAX_PREMIUM = 250.0

@@ -454,7 +454,10 @@ def bot_status(session_token: str):
 
     trading_mode = get_user_trading_mode(user_id)
     import broker_sync
+    import data_fetcher
     sync_status = broker_sync.get_user_sync_status(user_id)
+    md_health = data_fetcher.get_market_data_health()
+    opt_select = data_fetcher.OPTION_SELECT_STATUS.get(user_id)
 
     if session:
         return {
@@ -463,6 +466,8 @@ def bot_status(session_token: str):
             "client_id": session.get("client_id", "Unknown"),
             "trading_mode": trading_mode,
             "sync_status": sync_status,
+            "market_data_health": md_health,
+            "option_selection": opt_select,
         }
 
     return {
@@ -470,6 +475,8 @@ def bot_status(session_token: str):
         "bot_running": bot_running,
         "trading_mode": trading_mode,
         "sync_status": sync_status,
+        "market_data_health": md_health,
+        "option_selection": opt_select,
     }
 
 @app.post("/start-bot")
@@ -803,6 +810,8 @@ def get_user_trades_api(session_token: str, sync: bool = False):
             "total_gross_pnl": round(total_realized_pnl + total_unrealized_pnl, 2),
         },
         "analytics": broker_sync.build_pnl_analytics(rows),
+        "market_data_health": data_fetcher.get_market_data_health(),
+        "option_selection": data_fetcher.OPTION_SELECT_STATUS.get(user_id),
         "sync_status": sync_status,
     }
 
@@ -1051,11 +1060,16 @@ def admin_dashboard(admin_token: str, strategy: str | None = None):
             u["overall_realized_pnl"] = u_pnl_info["realized_pnl"]
             u["closed_trades_count"] = u_pnl_info["closed_count"]
             u["total_trades_count"] = u_pnl_info["total_count"]
+            u["option_selection"] = data_fetcher.OPTION_SELECT_STATUS.get(u_id)
 
             results.append(u)
 
         import broker_sync
-        return {"users": results, "analytics": broker_sync.build_pnl_analytics(all_trade_rows)}
+        return {
+            "users": results,
+            "analytics": broker_sync.build_pnl_analytics(all_trade_rows),
+            "market_data_health": data_fetcher.get_market_data_health(),
+        }
     except Exception as e:
         return {"error": str(e)}
 

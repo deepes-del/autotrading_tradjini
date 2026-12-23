@@ -59,19 +59,60 @@ _ACTIVE_USER_CACHE = {
     "cached_at": 0.0
 }
 _active_user_lock = threading.Lock()
+_FAILED_INDEX_LTP_USERS: dict[str, float] = {}
 
 
-def _get_any_active_user_id() -> str | None:
-    """Return any approved user_id that currently has an active broker session, prioritized by freshest first (cached for 15s)."""
-    from session_manager import is_account_approved
+def mark_active_user_session_failed(user_id: str, reason: str = "", cooldown_sec: float = 60.0) -> None:
+    """Temporarily avoid selecting `user_id` for shared index LTP polling after auth/rate-limit/data failure."""
+    if not user_id:
+        return
+    now = time.time()
+    with _active_user_lock:
+        _FAILED_INDEX_LTP_USERS[user_id] = now + max(1.0, float(cooldown_sec))
+        if _ACTIVE_USER_CACHE.get("user_id") == user_id:
+            _ACTIVE_USER_CACHE["user_id"] = None
+            _ACTIVE_USER_CACHE["cached_at"] = 0.0
+    logging.warning(f"[INDEX_SESSION_FAILOVER] Cooling down user={user_id} for {cooldown_sec:.0f}s (reason={reason})")
+
+
+def clear_failed_active_user_session(user_id: str) -> None:
+    """Clear any temporary index-LTP cooldown for `user_id` after a healthy response."""
+    if not user_id:
+        return
+    with _active_user_lock:
+        _FAILED_INDEX_LTP_USERS.pop(user_id, None)
+
+
+def _is_eligible_active_session_user(uid: str, now: float, exclude_users: set[str] | None = None) -> bool:
+    import session_manager
+    if not uid:
+        return False
+    if exclude_users and uid in exclude_users:
+        return False
+    with _active_user_lock:
+        if _FAILED_INDEX_LTP_USERS.get(uid, 0.0) > now:
+            return False
+    if not session_manager.is_account_approved(uid):
+        return False
+    return session_manager.get_user_session(uid) is not None
+
+
+def _get_any_active_user_id(exclude_users: set[str] | None = None) -> str | None:
+    """
+    Return an approved user_id with a verified active broker session (cached for 15s),
+    skipping blocked, disconnected, unauthorized, or recently-failed sessions.
+    """
     now = time.time()
     with _active_user_lock:
         cached_uid = _ACTIVE_USER_CACHE["user_id"]
-        if cached_uid is not None and (now - _ACTIVE_USER_CACHE["cached_at"]) < 15.0:
-            if is_account_approved(cached_uid):
-                return cached_uid
-            _ACTIVE_USER_CACHE["user_id"] = None
-            _ACTIVE_USER_CACHE["cached_at"] = 0.0
+        cached_at = _ACTIVE_USER_CACHE["cached_at"]
+    if cached_uid is not None and (now - cached_at) < 15.0:
+        if _is_eligible_active_session_user(cached_uid, now, exclude_users):
+            return cached_uid
+        with _active_user_lock:
+            if _ACTIVE_USER_CACHE.get("user_id") == cached_uid:
+                _ACTIVE_USER_CACHE["user_id"] = None
+                _ACTIVE_USER_CACHE["cached_at"] = 0.0
 
     try:
         from supabase_client import supabase
@@ -85,7 +126,7 @@ def _get_any_active_user_id() -> str | None:
         )
         for row in (res.data or []):
             uid = row.get("user_id")
-            if uid and is_account_approved(uid):
+            if _is_eligible_active_session_user(uid, now, exclude_users):
                 with _active_user_lock:
                     _ACTIVE_USER_CACHE["user_id"] = uid
                     _ACTIVE_USER_CACHE["cached_at"] = now
@@ -472,10 +513,14 @@ def build_instrument_map(force: bool = False) -> bool:
             key = f"{r['symbol']}_{int(r['strike'])}_{r['option_type']}"
             ls_val = int(r.get("lot_size") or 0)
             new_map[key] = {
-                "token":    r["sym_id"],
-                "symbol":   r["trad_symbol"],
-                "expiry":   r["expiry"],
-                "lot_size": ls_val,
+                "token":       r["sym_id"],
+                "symbol":      r["trad_symbol"],
+                "expiry":      r["expiry"],
+                "lot_size":    ls_val,
+                "exchange":    "NFO",
+                "index":       r["symbol"],
+                "strike":      int(r["strike"]),
+                "option_type": r["option_type"],
             }
             if 0 < ls_val <= 500:
                 lot_counts[ls_val] = lot_counts.get(ls_val, 0) + 1
@@ -684,88 +729,306 @@ def _find_closest_strike(key_prefix: str, atm_strike: int, step: int, opt_type: 
     return closest_key
 
 
+OPTION_SCAN_GLOBAL_MAX_WORKERS = 6
+from concurrent.futures import ThreadPoolExecutor as _OptThreadPoolExecutor, as_completed as _opt_as_completed
+_GLOBAL_OPTION_SCAN_POOL = _OptThreadPoolExecutor(max_workers=OPTION_SCAN_GLOBAL_MAX_WORKERS, thread_name_prefix="opt-scan")
+_option_scan_metrics_lock = threading.Lock()
+_active_option_scans = 0
+_active_option_broker_requests = 0
+_queued_option_requests = 0
+
+
+def get_option_scan_metrics() -> dict:
+    with _option_scan_metrics_lock:
+        return {
+            "max_workers": OPTION_SCAN_GLOBAL_MAX_WORKERS,
+            "active_scans": _active_option_scans,
+            "active_requests": _active_option_broker_requests,
+            "queued_requests": _queued_option_requests,
+        }
+
+
+def _parse_expiry_date(expiry_val) -> datetime.date | None:
+    if not expiry_val:
+        return None
+    s = str(expiry_val).strip()
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d%b%Y", "%Y/%m/%d"):
+        try:
+            return datetime.datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    try:
+        dt = pd.to_datetime(s, errors="coerce")
+        if not pd.isna(dt):
+            return dt.date()
+    except Exception:
+        pass
+    return None
+
+
 def select_option_by_premium_range(
     user_id: str,
     index_ltp: float,
     index_name: str = "NIFTY",
     option_type: str = "PE",
     min_premium: float = 180.0,
-    max_premium: float = 220.0,
+    max_premium: float = 250.0,
     max_candidates: int = 30,
 ) -> tuple[str | None, str | None, float | None, str | None]:
     """
     Select an eligible CE/PE contract (ATM, ITM, or OTM) for `index_name` whose LIVE
-    option premium is strictly within [min_premium, max_premium] (₹180–₹220),
+    option premium is strictly within [min_premium, max_premium] (₹180–₹250),
     picking the contract with the HIGHEST available premium in range.
 
+    Uses a shared application-wide ThreadPoolExecutor (OPTION_SCAN_GLOBAL_MAX_WORKERS)
+    and validates NFO exchange, CE/PE type, nearest valid expiry, and non-ambiguous tokens.
     Returns (sym_id, trad_symbol, live_ltp, expiry) or (None, None, None, None).
     """
+    global _active_option_scans, _active_option_broker_requests, _queued_option_requests
+    import data_fetcher
+
     index_upper = (index_name or "NIFTY").upper().strip()
     opt_upper = (option_type or "PE").upper().strip()
     if opt_upper not in ("CE", "PE"):
+        data_fetcher.OPTION_SELECT_STATUS[user_id] = {
+            "selected_symbol": None,
+            "selected_ltp": None,
+            "failure_reason": f"Invalid option type {opt_upper}",
+            "updated_at": time.time(),
+        }
         return None, None, None, None
 
-    candidates: list[tuple[float, int, dict]] = []
+    today_ist = datetime.datetime.now(IST).date()
+    parsed_entries: list[tuple[int, datetime.date, str, dict]] = []
+    seen_strike_exp_tokens: dict[tuple[int, str], set[str]] = {}
     with instrument_map_lock:
         for key, entry in instrument_map.items():
             parts = key.split("_")
-            if len(parts) == 3 and parts[0] == index_upper and parts[2] == opt_upper:
-                try:
-                    strike_val = int(parts[1])
-                except ValueError:
-                    continue
-                candidates.append((abs(strike_val - float(index_ltp)), strike_val, dict(entry)))
+            if len(parts) != 3 or parts[0] != index_upper or parts[2] != opt_upper:
+                continue
+            try:
+                strike_val = int(parts[1])
+            except ValueError:
+                continue
+            exch = str(entry.get("exchange") or "NFO").upper().strip()
+            if exch != "NFO":
+                continue
+            entry_opt = str(entry.get("option_type") or opt_upper).upper().strip()
+            if entry_opt != opt_upper:
+                continue
+            entry_idx = str(entry.get("index") or index_upper).upper().strip()
+            if entry_idx != index_upper:
+                continue
+            tok = str(entry.get("token") or "").strip()
+            sym = str(entry.get("symbol") or "").strip()
+            if not tok or not sym:
+                continue
+            exp_date = _parse_expiry_date(entry.get("expiry"))
+            if exp_date is None or exp_date < today_ist:
+                continue
+            exp_iso = exp_date.isoformat()
+            seen_strike_exp_tokens.setdefault((strike_val, exp_iso), set()).add(tok)
+            parsed_entries.append((strike_val, exp_date, exp_iso, dict(entry)))
+
+    if not parsed_entries:
+        err_msg = f"No valid non-expired NFO {index_upper} {opt_upper} contracts in instrument_map"
+        logging.error(f"[OPTION_SCAN_FAILED] user={user_id} {err_msg}")
+        data_fetcher.OPTION_SELECT_STATUS[user_id] = {
+            "selected_symbol": None,
+            "selected_ltp": None,
+            "failure_reason": err_msg,
+            "updated_at": time.time(),
+        }
+        return None, None, None, None
+
+    nearest_exp_date = min(item[1] for item in parsed_entries)
+    candidates: list[tuple[float, int, dict]] = []
+    seen_tokens: set[str] = set()
+    for strike_val, exp_date, exp_iso, entry in parsed_entries:
+        if exp_date != nearest_exp_date:
+            continue
+        if len(seen_strike_exp_tokens.get((strike_val, exp_iso), set())) > 1:
+            logging.warning(
+                f"[OPTION_STRIKE_REJECTED] user={user_id} index={index_upper} strike={strike_val} "
+                f"expiry={exp_iso} reason=ambiguous_duplicate_contract"
+            )
+            continue
+        tok = str(entry.get("token") or "").strip()
+        if tok in seen_tokens:
+            continue
+        seen_tokens.add(tok)
+        candidates.append((abs(strike_val - float(index_ltp)), strike_val, entry))
 
     if not candidates:
-        logging.error(f"[OPTION SELECT] No {index_upper} {opt_upper} contracts in instrument_map")
+        err_msg = f"No unambiguous nearest-expiry {index_upper} {opt_upper} contracts in instrument_map"
+        logging.error(f"[OPTION_SCAN_FAILED] user={user_id} {err_msg}")
+        data_fetcher.OPTION_SELECT_STATUS[user_id] = {
+            "selected_symbol": None,
+            "selected_ltp": None,
+            "failure_reason": err_msg,
+            "updated_at": time.time(),
+        }
         return None, None, None, None
 
     candidates.sort(key=lambda item: item[0])
     scan_list = candidates[:max_candidates]
+    scan_start = time.monotonic()
+    scan_deadline = scan_start + 8.0
+    scan_expired = threading.Event()
 
-    import data_fetcher
+    with _option_scan_metrics_lock:
+        _active_option_scans += 1
+        _queued_option_requests += len(scan_list)
+        act_scans = _active_option_scans
+        act_reqs = _active_option_broker_requests
+        q_reqs = _queued_option_requests
+
+    logging.info(
+        f"[OPTION_SCAN_STARTED] user={user_id} index={index_upper} type={opt_upper} "
+        f"spot={float(index_ltp):.2f} range=₹{min_premium:.0f}-₹{max_premium:.0f} "
+        f"candidates={len(scan_list)} nearest_expiry={nearest_exp_date.isoformat()} "
+        f"active_scans={act_scans} active_requests={act_reqs} queued_requests={q_reqs}"
+    )
+
     eligible: list[dict] = []
-    scan_deadline = time.monotonic() + 8.0
-    scanned = 0
-    with data_fetcher._fast_option_scan():
-        for _, strike_val, entry in scan_list:
-            if time.monotonic() >= scan_deadline:
-                logging.warning(
-                    f"[OPTION SELECT] 8.0s scan deadline reached for {index_upper} {opt_upper} "
-                    f"after {scanned}/{len(scan_list)} strikes."
-                )
+    timed_out = False
+    timeout_count = 0
+    ltp_failures = 0
+
+    def _probe_strike(item):
+        global _active_option_broker_requests, _queued_option_requests
+        _, strike_val, entry = item
+        if scan_expired.is_set():
+            with _option_scan_metrics_lock:
+                _queued_option_requests = max(0, _queued_option_requests - 1)
+            return ("expired", strike_val, "", "", entry.get("expiry"), None, 0.0)
+        tok = str(entry.get("token") or "").strip()
+        sym = str(entry.get("symbol") or "").strip()
+        exp = entry.get("expiry")
+        if not tok or not sym:
+            with _option_scan_metrics_lock:
+                _queued_option_requests = max(0, _queued_option_requests - 1)
+            return ("invalid", strike_val, tok, sym, exp, None, 0.0)
+        with _option_scan_metrics_lock:
+            _queued_option_requests = max(0, _queued_option_requests - 1)
+            _active_option_broker_requests += 1
+        t0 = time.monotonic()
+        try:
+            with data_fetcher._fast_option_scan():
+                ltp_val = data_fetcher._fetch_option_ltp_raw(user_id, tok, sym)
+        finally:
+            with _option_scan_metrics_lock:
+                _active_option_broker_requests = max(0, _active_option_broker_requests - 1)
+        dt_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        if scan_expired.is_set():
+            return ("expired", strike_val, tok, sym, exp, None, dt_ms)
+        return ("ok", strike_val, tok, sym, exp, ltp_val, dt_ms)
+
+    futures = [_GLOBAL_OPTION_SCAN_POOL.submit(_probe_strike, item) for item in scan_list]
+    try:
+        for fut in _opt_as_completed(futures, timeout=max(0.5, scan_deadline - time.monotonic())):
+            if scan_expired.is_set():
+                timed_out = True
                 break
-            tok = str(entry.get("token") or "")
-            sym = str(entry.get("symbol") or "")
-            exp = entry.get("expiry")
-            if not tok or not sym:
-                continue
-            scanned += 1
-            live_ltp = data_fetcher._fetch_option_ltp_raw(user_id, tok, sym)
-            if live_ltp is None:
-                continue
-            price = float(live_ltp)
-            if min_premium <= price <= max_premium:
-                eligible.append({
-                    "token": tok,
-                    "symbol": sym,
-                    "ltp": price,
-                    "expiry": exp,
-                    "strike": strike_val,
-                })
+            status_tag, strike_val, tok, sym, exp, live_ltp, dt_ms = fut.result()
+            if status_tag == "expired":
+                timeout_count += 1
+            elif status_tag == "invalid":
+                logging.debug(f"[OPTION_STRIKE_REJECTED] user={user_id} strike={strike_val} reason=missing_token_or_symbol")
+            elif live_ltp is None or float(live_ltp) <= 0:
+                ltp_failures += 1
+                logging.debug(
+                    f"[OPTION_STRIKE_REJECTED] user={user_id} sym={sym} strike={strike_val} "
+                    f"ltp={live_ltp} duration_ms={dt_ms} reason=ltp_unavailable"
+                )
+            else:
+                price = float(live_ltp)
+                logging.debug(
+                    f"[OPTION_STRIKE_CHECK] user={user_id} sym={sym} strike={strike_val} "
+                    f"ltp=₹{price:.2f} duration_ms={dt_ms}"
+                )
+                if min_premium <= price <= max_premium:
+                    eligible.append({
+                        "token": tok,
+                        "symbol": sym,
+                        "ltp": price,
+                        "expiry": exp,
+                        "strike": strike_val,
+                    })
+                else:
+                    rej_reason = f"below_min_{min_premium:.0f}" if price < min_premium else f"above_max_{max_premium:.0f}"
+                    logging.debug(
+                        f"[OPTION_STRIKE_REJECTED] user={user_id} sym={sym} strike={strike_val} "
+                        f"ltp=₹{price:.2f} duration_ms={dt_ms} reason={rej_reason}"
+                    )
+            if time.monotonic() >= scan_deadline:
+                timed_out = True
+                scan_expired.set()
+                break
+    except Exception as scan_exc:
+        timed_out = True
+        timeout_count += 1
+        scan_expired.set()
+        logging.warning(
+            f"[OPTION_SCAN_TIMEOUT] user={user_id} index={index_upper} type={opt_upper} "
+            f"duration_s={round(time.monotonic() - scan_start, 2)} timeouts={timeout_count} error={scan_exc}"
+        )
+    finally:
+        scan_expired.set()
+        cancelled_unstarted = 0
+        for f in futures:
+            if not f.done() and f.cancel():
+                cancelled_unstarted += 1
+        with _option_scan_metrics_lock:
+            _active_option_scans = max(0, _active_option_scans - 1)
+            if cancelled_unstarted:
+                _queued_option_requests = max(0, _queued_option_requests - cancelled_unstarted)
+            rem_scans = _active_option_scans
+            rem_reqs = _active_option_broker_requests
+            rem_q = _queued_option_requests
+        logging.debug(
+            f"[OPTION_SCAN_METRICS] user={user_id} duration_s={round(time.monotonic() - scan_start, 2)} "
+            f"timeouts={timeout_count} cancelled_queued={cancelled_unstarted} "
+            f"active_scans={rem_scans} active_requests={rem_reqs} queued_requests={rem_q}"
+        )
+
+    if timed_out and not eligible:
+        err_msg = f"Option scan timed out after {round(time.monotonic() - scan_start, 2)}s ({len(scan_list)} strikes)"
+        logging.warning(f"[OPTION_SCAN_FAILED] user={user_id} {err_msg}")
+        data_fetcher.OPTION_SELECT_STATUS[user_id] = {
+            "selected_symbol": None,
+            "selected_ltp": None,
+            "failure_reason": err_msg,
+            "updated_at": time.time(),
+        }
+        return None, None, None, None
 
     if not eligible:
-        logging.warning(
-            f"[OPTION SELECT] No {index_upper} {opt_upper} contract found in ₹{min_premium:.0f}-₹{max_premium:.0f} "
-            f"(spot={index_ltp:.2f}, scanned={len(scan_list)} strikes) — skipping trade."
+        err_msg = (
+            f"No {index_upper} {opt_upper} in ₹{min_premium:.0f}-₹{max_premium:.0f} "
+            f"(spot={index_ltp:.2f}, scanned={len(scan_list)}, ltp_failures={ltp_failures})"
         )
+        logging.warning(f"[OPTION_SCAN_FAILED] user={user_id} {err_msg}")
+        data_fetcher.OPTION_SELECT_STATUS[user_id] = {
+            "selected_symbol": None,
+            "selected_ltp": None,
+            "failure_reason": err_msg,
+            "updated_at": time.time(),
+        }
         return None, None, None, None
 
     best = max(eligible, key=lambda c: c["ltp"])
+    data_fetcher.OPTION_SELECT_STATUS[user_id] = {
+        "selected_symbol": best["symbol"],
+        "selected_ltp": best["ltp"],
+        "failure_reason": None,
+        "updated_at": time.time(),
+    }
     logging.info(
-        f"[OPTION SELECT] Selected {best['symbol']} (token={best['token']}, strike={best['strike']}, "
-        f"expiry={best['expiry']}) at live LTP ₹{best['ltp']:.2f} "
-        f"(highest of {len(eligible)} eligible in ₹{min_premium:.0f}-₹{max_premium:.0f})"
+        f"[OPTION_SELECTED] user={user_id} sym={best['symbol']} token={best['token']} strike={best['strike']} "
+        f"expiry={best['expiry']} ltp=₹{best['ltp']:.2f} "
+        f"(highest of {len(eligible)} eligible in ₹{min_premium:.0f}-₹{max_premium:.0f}, "
+        f"duration_s={round(time.monotonic() - scan_start, 2)}, timeouts={timeout_count})"
     )
     return best["token"], best["symbol"], best["ltp"], best["expiry"]
 

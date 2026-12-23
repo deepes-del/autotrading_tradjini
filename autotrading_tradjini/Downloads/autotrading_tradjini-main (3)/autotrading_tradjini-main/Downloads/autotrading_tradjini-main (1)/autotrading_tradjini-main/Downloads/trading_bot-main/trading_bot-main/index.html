@@ -833,8 +833,14 @@
       <div class="health-bar">
         <div class="health-pills">
           <span class="pill" id="sync-pill">Sync: Checking…</span>
+          <span class="pill" id="md-health-pill">Market Data: Checking…</span>
         </div>
         <span style="color:#64748b;font-size:.74rem" id="last-sync-time">—</span>
+      </div>
+      <div id="md-detail-bar" style="font-size:.75rem;color:#94a3b8;margin-bottom:10px;display:flex;flex-wrap:wrap;gap:10px">
+        <span id="md-ltp-info">Index LTP: —</span>
+        <span id="md-err-info"></span>
+        <span id="md-opt-info"></span>
       </div>
 
       <div class="summary-grid">
@@ -1505,6 +1511,41 @@
           lastSyncEl.textContent = ss.last_synced_at
             ? `Last synced: ${new Date(ss.last_synced_at).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false })}`
             : 'Not synced yet';
+        }
+
+        // Market Data Health & Option Selection Diagnostics
+        const mdh = data.market_data_health || {};
+        const curIdx = (document.getElementById('index') && document.getElementById('index').value) || 'NIFTY';
+        const idxHealth = mdh[curIdx] || mdh.NIFTY || {};
+        const mdPill = document.getElementById('md-health-pill');
+        const mdLtpEl = document.getElementById('md-ltp-info');
+        const mdErrEl = document.getElementById('md-err-info');
+        const mdOptEl = document.getElementById('md-opt-info');
+        if (mdPill) {
+          const st = String(idxHealth.status || 'UNAVAILABLE').toUpperCase();
+          mdPill.className = 'pill ' + (st === 'LIVE' ? 'pill-ok' : (st === 'STALE' ? 'pill-warn' : 'pill-err'));
+          mdPill.textContent = `${curIdx} Feed: ${st}`;
+        }
+        if (mdLtpEl) {
+          const ltpTxt = idxHealth.ltp != null ? Number(idxHealth.ltp).toFixed(2) : '—';
+          const updTxt = idxHealth.last_success_age != null ? `${idxHealth.last_success_age}s ago` : 'never';
+          mdLtpEl.textContent = `${curIdx} LTP: ${ltpTxt} (Updated: ${updTxt})`;
+        }
+        if (mdErrEl) {
+          mdErrEl.style.color = idxHealth.last_error ? '#fca5a5' : '#64748b';
+          mdErrEl.textContent = idxHealth.last_error ? `Last Broker Error: ${idxHealth.last_error}` : '';
+        }
+        if (mdOptEl) {
+          const os = data.option_selection || null;
+          if (os && os.selected_symbol) {
+            mdOptEl.style.color = '#86efac';
+            mdOptEl.textContent = `Selected Option: ${os.selected_symbol} @ ₹${Number(os.selected_ltp || 0).toFixed(2)}`;
+          } else if (os && os.failure_reason) {
+            mdOptEl.style.color = '#fca5a5';
+            mdOptEl.textContent = `Option Scan Failed: ${os.failure_reason}`;
+          } else {
+            mdOptEl.textContent = '';
+          }
         }
 
         // Summary KPIs

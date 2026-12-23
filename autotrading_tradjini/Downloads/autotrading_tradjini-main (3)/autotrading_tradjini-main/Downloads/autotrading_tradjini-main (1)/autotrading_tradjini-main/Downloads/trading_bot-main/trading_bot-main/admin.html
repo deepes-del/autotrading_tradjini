@@ -159,6 +159,10 @@
 
     <!-- ALL-USERS P&L DASHBOARD & CHARTS -->
     <div class="pnl-dash" id="global-pnl-dash">
+      <div id="admin-md-health-bar" style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:12px;padding:8px 12px;background:#0d1117;border:1px solid #1e293b;border-radius:8px;font-size:.78rem;color:#94a3b8">
+        <span id="adm-md-nifty">NIFTY: Checking…</span>
+        <span id="adm-md-bnf">BANKNIFTY: Checking…</span>
+      </div>
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
         <span class="section-title" style="font-size:.98rem">📊 Overall P&amp;L Dashboard (All Users)</span>
         <div class="chart-tabs">
@@ -426,6 +430,20 @@ async function fetchUsers() {
     const res = await fetch(`/admin/dashboard?admin_token=${adminToken}${stratParam}`);
     const data = await res.json();
     if (data.error === 'Unauthorized') { adminLogout(); return; }
+    if (data.market_data_health) {
+      const renderIdxHealth = (elId, label, h) => {
+        const el = document.getElementById(elId);
+        if (!el || !h) return;
+        const st = String(h.status || 'UNAVAILABLE').toUpperCase();
+        const col = st === 'LIVE' ? '#10b981' : (st === 'STALE' ? '#f59e0b' : '#f43f5e');
+        const ltp = h.ltp != null ? Number(h.ltp).toFixed(2) : '—';
+        const age = h.last_success_age != null ? `${h.last_success_age}s ago` : 'never';
+        const err = h.last_error ? ` · Err: ${escHtml(h.last_error)}` : '';
+        el.innerHTML = `<strong>${label}:</strong> <span style="color:${col};font-weight:700">${st}</span> · LTP ${ltp} · Updated ${age}${err}`;
+      };
+      renderIdxHealth('adm-md-nifty', 'NIFTY', data.market_data_health.NIFTY);
+      renderIdxHealth('adm-md-bnf', 'BANKNIFTY', data.market_data_health.BANKNIFTY);
+    }
     if (data.analytics) {
       globalAnalyticsCache = data.analytics;
       applyAnalyticsKpis('g', data.analytics);
@@ -489,11 +507,17 @@ async function fetchUsers() {
       const overallPnlCls = overallPnlVal >= 0 ? 'pnl-positive' : 'pnl-negative';
       const overallPnlHtml = `<span class="${overallPnlCls}">${fmtInr(overallPnlVal)}</span><br><small style="color:#64748b">${u.closed_trades_count ?? 0} closed</small>`;
 
+      const optSelHtml = u.option_selection
+        ? (u.option_selection.selected_symbol
+            ? `<br><small style="color:#86efac">Opt: ${escHtml(u.option_selection.selected_symbol)} @ ₹${Number(u.option_selection.selected_ltp || 0).toFixed(2)}</small>`
+            : (u.option_selection.failure_reason ? `<br><small style="color:#fca5a5">Opt Err: ${escHtml(u.option_selection.failure_reason)}</small>` : ''))
+        : '';
+
       return `<tr>
         <td class="mono">${u.user_id}</td>
         <td>${escHtml(u.name)}<br><small style="color:#64748b">${escHtml(u.phone)}</small></td>
         <td><span class="badge badge-${u.status}">${u.status.toUpperCase()}</span><br>${botStatusStr}</td>
-        <td>${escHtml(stratName)}<br>${modeBadge}</td>
+        <td>${escHtml(stratName)}<br>${modeBadge}${optSelHtml}</td>
         <td>${overallPnlHtml}</td>
         <td>${openPosHtml}</td>
         <td>${brokerStatus}</td>

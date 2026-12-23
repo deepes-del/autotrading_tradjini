@@ -701,23 +701,25 @@ def resolve_option_for_mode(
     signal: dict,
     index_name: str,
     trading_mode: str,
-    min_premium: float = 180.0,
-    max_premium: float = 220.0,
+    min_premium: float | None = None,
+    max_premium: float | None = None,
 ) -> tuple[str | None, str | None, float | None, str, str, str | None]:
     """
     Resolve the option contract based on trading_mode (BUYER vs SELLER) and select
-    the highest-premium contract strictly within [min_premium, max_premium] (default ₹180–₹220;
-    Strategy 3 uses ₹180–₹240) using live option prices.
+    the highest-premium contract strictly within [min_premium, max_premium] (default ₹180–₹250)
+    using live option prices.
 
     Buyer Mode:
-      - Bullish ('CE') -> BUY CE (₹180–₹220)
-      - Bearish ('PE') -> BUY PE (₹180–₹220)
+      - Bullish ('CE') -> BUY CE (₹180–₹250)
+      - Bearish ('PE') -> BUY PE (₹180–₹250)
     Seller Mode:
-      - Bullish ('CE') -> SELL PE (₹180–₹220)
-      - Bearish ('PE') -> SELL CE (₹180–₹220)
+      - Bullish ('CE') -> SELL PE (₹180–₹250)
+      - Bearish ('PE') -> SELL CE (₹180–₹250)
 
     Returns (opt_tok, opt_sym, option_ltp, target_opt_type, signal_direction, expiry).
     """
+    min_p = float(min_premium if min_premium is not None else getattr(config, "OPTION_MIN_PREMIUM", 180.0))
+    max_p = float(max_premium if max_premium is not None else getattr(config, "OPTION_MAX_PREMIUM", 250.0))
     mode = normalize_trading_mode(trading_mode)
     signal_direction = str(signal.get("signal_type") or signal.get("direction") or "PE").upper()
     if signal_direction not in ("CE", "PE"):
@@ -737,8 +739,8 @@ def resolve_option_for_mode(
         index_ltp=float(index_ltp),
         index_name=index_name,
         option_type=target_opt_type,
-        min_premium=min_premium,
-        max_premium=max_premium,
+        min_premium=min_p,
+        max_premium=max_p,
     )
     return opt_tok, opt_sym, option_ltp, target_opt_type, signal_direction, expiry
 
@@ -810,6 +812,78 @@ def _has_open_position_at_broker(user_id: str, opt_tok: str, opt_sym: str) -> tu
     return False, None
 
 
+def validate_pre_entry_index_ltp(
+    user_id: str,
+    user_index: str,
+    signal_direction: str,
+    strat_sl_price: float,
+    strat_target_price: float,
+    ltp_snapshot: dict | None = None,
+) -> tuple[bool, str | None]:
+    """
+    Validate latest live index LTP immediately before broker entry order submission:
+      - Must exist, be positive, from a trusted source, and within LIVE_LTP_MAX_AGE_SECONDS.
+      - Must NOT have already crossed strat_target_price or strat_sl_price.
+    """
+    snap = ltp_snapshot if ltp_snapshot is not None else data_fetcher.get_live_index_ltp_snapshot(user_index)
+    ltp_val = snap.get("ltp")
+    recv_ts = float(snap.get("received_ts") or 0.0)
+    source = str(snap.get("source") or "none")
+    fresh_status = str(snap.get("freshness_status") or "UNAVAILABLE")
+    age_ms = snap.get("age_ms")
+    max_age_sec = float(getattr(config, "LIVE_LTP_MAX_AGE_SECONDS", 5.0))
+
+    if (
+        ltp_val is None
+        or float(ltp_val) <= 0
+        or recv_ts <= 0
+        or fresh_status == "STALE"
+        or source not in getattr(data_fetcher, "TRUSTED_LIVE_LTP_SOURCES", {"tradejini_broker"})
+        or (age_ms is not None and float(age_ms) > max_age_sec * 1000.0)
+    ):
+        logging.warning(
+            f"[ENTRY_REJECTED_STALE_LTP] user={user_id} index={user_index} ltp={ltp_val} "
+            f"received_ts={recv_ts:.3f} age_ms={age_ms} source={source} freshness={fresh_status}"
+        )
+        return False, f"Live {user_index} LTP unavailable or stale (status={fresh_status}, age_ms={age_ms})"
+
+    cur_ltp = float(ltp_val)
+    sig_dir = str(signal_direction or "PE").upper()
+    if sig_dir == "CE":
+        if cur_ltp >= float(strat_target_price):
+            logging.warning(
+                f"[ENTRY_REJECTED_TARGET_CROSSED] user={user_id} index={user_index} dir=CE "
+                f"ltp={cur_ltp:.2f} >= target={float(strat_target_price):.2f} received_ts={recv_ts:.3f} age_ms={age_ms} source={source}"
+            )
+            return False, f"Index {cur_ltp:.2f} already crossed bullish target {float(strat_target_price):.2f}"
+        if cur_ltp <= float(strat_sl_price):
+            logging.warning(
+                f"[ENTRY_REJECTED_SL_CROSSED] user={user_id} index={user_index} dir=CE "
+                f"ltp={cur_ltp:.2f} <= sl={float(strat_sl_price):.2f} received_ts={recv_ts:.3f} age_ms={age_ms} source={source}"
+            )
+            return False, f"Index {cur_ltp:.2f} already crossed bullish SL {float(strat_sl_price):.2f}"
+    else:
+        if cur_ltp <= float(strat_target_price):
+            logging.warning(
+                f"[ENTRY_REJECTED_TARGET_CROSSED] user={user_id} index={user_index} dir=PE "
+                f"ltp={cur_ltp:.2f} <= target={float(strat_target_price):.2f} received_ts={recv_ts:.3f} age_ms={age_ms} source={source}"
+            )
+            return False, f"Index {cur_ltp:.2f} already crossed bearish target {float(strat_target_price):.2f}"
+        if cur_ltp >= float(strat_sl_price):
+            logging.warning(
+                f"[ENTRY_REJECTED_SL_CROSSED] user={user_id} index={user_index} dir=PE "
+                f"ltp={cur_ltp:.2f} >= sl={float(strat_sl_price):.2f} received_ts={recv_ts:.3f} age_ms={age_ms} source={source}"
+            )
+            return False, f"Index {cur_ltp:.2f} already crossed bearish SL {float(strat_sl_price):.2f}"
+
+    logging.info(
+        f"[ENTRY_LTP_VALIDATION] PASSED user={user_id} index={user_index} dir={sig_dir} "
+        f"ltp={cur_ltp:.2f} sl={float(strat_sl_price):.2f} target={float(strat_target_price):.2f} "
+        f"received_ts={recv_ts:.3f} age_ms={age_ms} source={source} freshness={fresh_status}"
+    )
+    return True, None
+
+
 def _execute_entry_trade(
     user_id: str,
     user_index: str,
@@ -845,11 +919,22 @@ def _execute_entry_trade(
     entry_side = "SELL" if mode == "SELLER" else "BUY"
     exit_side = "BUY" if mode == "SELLER" else "SELL"
 
-    # 1. Stale market-data guard
+    # 1. Stale market-data guard + pre-entry index target/SL guard
     fresh, fresh_reason = data_fetcher.is_market_data_fresh(user_index)
     if not fresh:
         add_log(user_id, f"⚠️ Entry blocked — stale market data: {fresh_reason}")
-        logging.warning(f"[ENTRY_VALIDATION] REJECTED user={user_id} strat={user_strategy} reason=stale_data ({fresh_reason})")
+        logging.warning(f"[ENTRY_REJECTED_STALE_LTP] user={user_id} strat={user_strategy} reason={fresh_reason}")
+        return None
+
+    ltp_ok, ltp_err = validate_pre_entry_index_ltp(
+        user_id=user_id,
+        user_index=user_index,
+        signal_direction=signal_direction,
+        strat_sl_price=strat_sl_price,
+        strat_target_price=strat_target_price,
+    )
+    if not ltp_ok:
+        add_log(user_id, f"⚠️ Entry rejected: {ltp_err}")
         return None
 
     # 2. Quantity validation
@@ -989,6 +1074,18 @@ def _execute_entry_under_lock(
                 )
         except Exception:
             baseline_net_qty = None
+
+        # Final pre-submission LTP validation immediately before placing broker order
+        ltp_ok_final, ltp_err_final = validate_pre_entry_index_ltp(
+            user_id=user_id,
+            user_index=user_index,
+            signal_direction=signal_direction,
+            strat_sl_price=strat_sl_price,
+            strat_target_price=strat_target_price,
+        )
+        if not ltp_ok_final:
+            add_log(user_id, f"⚠️ Entry rejected right before order submission: {ltp_err_final}")
+            return None
 
         logging.info(
             f"[ORDER_SUBMISSION_STARTED] user={user_id} strat={user_strategy} side={entry_side} "
@@ -1652,13 +1749,19 @@ def evaluate_index_exit_condition(
     active_trade: dict,
     live_index_ltp: float | None,
     bar_info: dict | None = None,
+    ltp_meta: dict | None = None,
+    now_ts: float | None = None,
 ) -> tuple[bool, bool, float | None]:
     """
     Evaluate whether an active trade's Index SL or Index Target has been hit using:
-      - live_index_ltp (current index LTP), AND
+      - live_index_ltp (only when valid, positive, trusted source, received_ts > entry_epoch,
+        and age <= LIVE_LTP_MAX_AGE_SECONDS), AND
       - post-entry 1-minute intrabar high/low (only when bar_ts > entry_epoch).
     Returns (index_sl_hit, index_target_hit, trigger_price).
     """
+    if not active_trade or str(active_trade.get("status") or "OPEN").upper() != "OPEN":
+        return False, False, None
+
     idx_sl = active_trade.get("index_sl")
     idx_tgt = active_trade.get("index_target")
     if idx_sl is None or idx_tgt is None:
@@ -1666,13 +1769,63 @@ def evaluate_index_exit_condition(
 
     sig_dir = str(active_trade.get("signal_direction") or "PE").upper()
     entry_epoch = float(active_trade.get("entry_epoch") or 0.0)
-    live_idx = float(live_index_ltp) if live_index_ltp is not None else None
+    cur_ts = float(now_ts if now_ts is not None else time.time())
+    max_age_sec = float(getattr(config, "LIVE_LTP_MAX_AGE_SECONDS", 5.0))
+
+    live_idx: float | None = None
+    if live_index_ltp is not None and float(live_index_ltp) > 0:
+        if ltp_meta is None:
+            live_idx = float(live_index_ltp)
+        else:
+            recv_ts = float(ltp_meta.get("received_ts") or 0.0)
+            source = str(ltp_meta.get("source") or "none")
+            fresh_status = str(ltp_meta.get("freshness_status") or "UNAVAILABLE")
+            idx_name = str(active_trade.get("index_name") or ltp_meta.get("index") or "NIFTY")
+            age_sec = (cur_ts - recv_ts) if recv_ts > 0 else float("inf")
+            if source not in getattr(data_fetcher, "TRUSTED_LIVE_LTP_SOURCES", {"tradejini_broker"}):
+                logging.warning(
+                    f"[EXIT_REJECTED_STALE_LTP] index={idx_name} ltp={live_index_ltp} "
+                    f"reason=untrusted_source source={source}"
+                )
+            elif recv_ts <= entry_epoch:
+                logging.warning(
+                    f"[EXIT_REJECTED_PRE_ENTRY_LTP] index={idx_name} ltp={live_index_ltp} "
+                    f"received_ts={recv_ts:.3f} <= entry_epoch={entry_epoch:.3f}"
+                )
+            elif fresh_status == "STALE" or age_sec > max_age_sec:
+                logging.warning(
+                    f"[EXIT_REJECTED_STALE_LTP] index={idx_name} ltp={live_index_ltp} "
+                    f"received_ts={recv_ts:.3f} age_ms={round(age_sec * 1000.0, 1)} "
+                    f"freshness={fresh_status} limit_s={max_age_sec}"
+                )
+            else:
+                live_idx = float(live_index_ltp)
 
     post_high = None
     post_low = None
-    if bar_info and float(bar_info.get("bar_ts") or 0.0) > entry_epoch:
-        post_high = float(bar_info["high"]) if bar_info.get("high") is not None else None
-        post_low = float(bar_info["low"]) if bar_info.get("low") is not None else None
+    if isinstance(bar_info, dict) and float(bar_info.get("bar_ts") or 0.0) > entry_epoch:
+        trade_idx_up = str(active_trade.get("index_name") or "").upper().strip()
+        bar_idx_up = str(bar_info.get("index") or "").upper().strip()
+        bar_updated_at = bar_info.get("updated_at")
+        bar_age_sec = (cur_ts - float(bar_updated_at)) if bar_updated_at is not None else None
+        feed_is_stale = (
+            ltp_meta is not None
+            and (
+                str(ltp_meta.get("freshness_status") or "UNAVAILABLE") == "STALE"
+                or str(ltp_meta.get("source") or "none") not in getattr(data_fetcher, "TRUSTED_LIVE_LTP_SOURCES", {"tradejini_broker"})
+            )
+        )
+        if bar_idx_up and trade_idx_up and bar_idx_up != trade_idx_up:
+            logging.warning(f"[EXIT_REJECTED_BAR_INDEX_MISMATCH] trade_idx={trade_idx_up} bar_idx={bar_idx_up}")
+        elif feed_is_stale:
+            logging.warning(f"[EXIT_REJECTED_STALE_BAR] index={trade_idx_up or 'UNKNOWN'} reason=feed_stale_or_untrusted")
+        elif bar_age_sec is not None and bar_age_sec > max_age_sec:
+            logging.warning(
+                f"[EXIT_REJECTED_STALE_BAR] index={trade_idx_up or 'UNKNOWN'} age_ms={round(bar_age_sec * 1000.0, 1)} limit_s={max_age_sec}"
+            )
+        else:
+            post_high = float(bar_info["high"]) if bar_info.get("high") is not None else None
+            post_low = float(bar_info["low"]) if bar_info.get("low") is not None else None
 
     if live_idx is None and post_high is None and post_low is None:
         return False, False, None
@@ -1696,6 +1849,16 @@ def evaluate_index_exit_condition(
         )
         ref_px = post_high if (sl_hit and post_high is not None and post_high >= float(idx_sl)) else (
             post_low if (tgt_hit and post_low is not None and post_low <= float(idx_tgt)) else live_idx
+        )
+
+    if sl_hit or tgt_hit:
+        tag = "INDEX_TARGET_HIT" if tgt_hit else "INDEX_SL_HIT"
+        recv_ts = float(ltp_meta.get("received_ts") or 0.0) if ltp_meta else 0.0
+        age_ms = round((cur_ts - recv_ts) * 1000.0, 1) if recv_ts > 0 else None
+        src = str(ltp_meta.get("source") or "bar") if ltp_meta else "direct"
+        logging.info(
+            f"[{tag}] dir={sig_dir} ref_px={ref_px} sl={idx_sl} tgt={idx_tgt} "
+            f"received_ts={recv_ts:.3f} age_ms={age_ms} source={src}"
         )
 
     return sl_hit, tgt_hit, ref_px
@@ -2147,13 +2310,14 @@ def _run_bot_logic(user_config: dict) -> None:
 
             # Common Index-Based Exit Monitoring (Index SL + Index Target + Post-Entry Intrabar High/Low)
             # + Optional Independent Option Protective SL Monitoring (applies to Strategy 1, 2 & 3)
-            live_index_ltp = data_fetcher.MARKET_LTP_CACHE.get(user_index)
+            ltp_snap = data_fetcher.get_live_index_ltp_snapshot(user_index)
+            live_index_ltp = ltp_snap.get("ltp")
             bar_info = data_fetcher.MARKET_BAR_CACHE.get(user_index)
             idx_sl = active_trade.get("index_sl")
             idx_tgt = active_trade.get("index_target")
 
             index_sl_hit, index_target_hit, live_idx = evaluate_index_exit_condition(
-                active_trade, live_index_ltp, bar_info
+                active_trade, live_index_ltp, bar_info, ltp_meta=ltp_snap
             )
             if idx_sl is not None and idx_tgt is not None and (index_target_hit or index_sl_hit):
                 exit_reason = "INDEX_TARGET_HIT" if index_target_hit else "INDEX_SL_HIT"
@@ -2288,7 +2452,7 @@ def _run_bot_logic(user_config: dict) -> None:
                     )
                     logging.info(f"[OPTION_SELECTION_STARTED] user={user_id} index={user_index} strat=strategy_three mode={trading_mode}")
                     opt_tok, opt_sym, option_ltp, target_opt_type, sig_dir, expiry = resolve_option_for_mode(
-                        user_id, signal, user_index, trading_mode, min_premium=180.0, max_premium=240.0
+                        user_id, signal, user_index, trading_mode, min_premium=180.0, max_premium=250.0
                     )
                     logging.info(f"[OPTION_SELECTED] User={user_id} Mode={trading_mode} Token={opt_tok} Symbol={opt_sym} LTP={option_ltp} Expiry={expiry}")
                     s3_setup = {"high": pat_high, "low": pat_low, "candle_size": abs(pat_high - pat_low)}
@@ -2331,7 +2495,7 @@ def _run_bot_logic(user_config: dict) -> None:
                         else:
                             clear_setup(user_id)
                     else:
-                        add_log(user_id, f"❌ No eligible {target_opt_type} option contract in ₹180–₹240 for Strategy Three — skipping trade")
+                        add_log(user_id, f"❌ No eligible {target_opt_type} option contract in ₹180–₹250 for Strategy Three — skipping trade")
                         clear_setup(user_id)
                 else:
                     setup = signal["setup"]
@@ -2403,9 +2567,11 @@ def _run_bot_logic(user_config: dict) -> None:
                             else:
                                 clear_setup(user_id)
                         else:
+                            opt_err = (data_fetcher.OPTION_SELECT_STATUS.get(user_id) or {}).get("failure_reason")
+                            err_suffix = f" ({opt_err})" if opt_err else ""
                             add_log(
                                 user_id,
-                                f"❌ No eligible {target_opt_type} option contract found within ₹180–₹220 for {user_index} — trade skipped.",
+                                f"❌ No eligible {target_opt_type} option contract found within ₹180–₹250 for {user_index}{err_suffix} — trade skipped.",
                             )
                             clear_setup(user_id)
 
