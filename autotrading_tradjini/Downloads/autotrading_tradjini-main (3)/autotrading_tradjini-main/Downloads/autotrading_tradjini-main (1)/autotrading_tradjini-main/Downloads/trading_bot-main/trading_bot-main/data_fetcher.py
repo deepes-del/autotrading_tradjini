@@ -802,8 +802,9 @@ def _market_data_engine_loop():
                 last_t_s2 = last_candle_time[index_name]["strategy_two"]
                 if latest_ts != last_t_s2:
                     is_setup_valid_s2, s_low_s2, s_high_s2, s_ema_s2, s_time_s2, candle_size = strategy_two.get_setup_levels(recent_df)
+                    sl_high_s2 = strategy_two.get_two_candle_sl_high(recent_df) if is_setup_valid_s2 else None
                     _update_shared_setup_and_signals(
-                        index_name, "strategy_two", is_setup_valid_s2, s_low_s2, s_high_s2, s_ema_s2, s_time_s2, live_ltp, last_candle_time, is_new_candle=True, candle_size=candle_size
+                        index_name, "strategy_two", is_setup_valid_s2, s_low_s2, s_high_s2, s_ema_s2, s_time_s2, live_ltp, last_candle_time, is_new_candle=True, candle_size=candle_size, sl_high=sl_high_s2
                     )
                 else:
                     _update_shared_setup_and_signals(
@@ -869,7 +870,8 @@ def _update_shared_setup_and_signals(
     live_ltp: float | None,
     last_candle_time: dict,
     is_new_candle: bool = False,
-    candle_size: float | None = None
+    candle_size: float | None = None,
+    sl_high: float | None = None,
 ):
     with market_cache_lock:
         if is_new_candle:
@@ -884,6 +886,8 @@ def _update_shared_setup_and_signals(
                 }
                 if candle_size is not None:
                     SHARED_SETUPS[index_name][strategy]["candle_size"] = candle_size
+                if sl_high is not None:
+                    SHARED_SETUPS[index_name][strategy]["sl_high"] = sl_high
                 logging.info(f"[MARKET ENGINE] Setup detected for {index_name} {strategy} at low {s_low}")
             else:
                 logging.info(f"[MARKET ENGINE] No setup detected for {index_name} {strategy} on new candle")

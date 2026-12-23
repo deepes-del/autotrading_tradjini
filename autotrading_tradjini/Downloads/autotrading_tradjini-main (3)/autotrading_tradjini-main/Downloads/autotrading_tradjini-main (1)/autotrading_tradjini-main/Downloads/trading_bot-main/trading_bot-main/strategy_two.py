@@ -48,3 +48,17 @@ def get_setup_levels(df):
     print(log_line)
 
     return setup_valid, setup_low, setup_high, setup_ema, candle_time, candle_size
+
+
+def get_two_candle_sl_high(df) -> float | None:
+    """
+    Return the higher high across the setup candle (df.iloc[-1]) and the candle
+    immediately preceding it (df.iloc[-2], if available) for Strategy Two SL.
+    """
+    if df is None or len(df) < 1:
+        return None
+    h1 = float(df.iloc[-1]["high"])
+    if len(df) >= 2:
+        h2 = float(df.iloc[-2]["high"])
+        return max(h1, h2)
+    return h1

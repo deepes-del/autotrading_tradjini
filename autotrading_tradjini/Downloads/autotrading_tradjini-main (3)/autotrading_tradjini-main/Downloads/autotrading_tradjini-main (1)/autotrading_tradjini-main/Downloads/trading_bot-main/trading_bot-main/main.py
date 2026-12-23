@@ -643,8 +643,11 @@ def calculate_index_sl_and_target(
     """
     candle_range = float(setup["high"] - setup["low"])
     if user_strategy == "strategy_two":
-        candle_size_val = float(setup.get("candle_size", candle_range))
-        sl_points = min(candle_size_val, 20.0)
+        if setup.get("sl_high") is not None:
+            sl_candle_range = max(0.0, float(setup["sl_high"]) - float(setup["low"]))
+        else:
+            sl_candle_range = float(setup.get("candle_size", candle_range))
+        sl_points = min(sl_candle_range, 20.0)
     else:
         sl_points = min(candle_range, 20.0)
 
@@ -678,7 +681,10 @@ def calculate_protective_option_sl(
     """
     mode = normalize_trading_mode(trading_mode)
     if setup and "high" in setup and "low" in setup:
-        candle_range = float(setup.get("candle_size", float(setup["high"]) - float(setup["low"])))
+        if setup.get("sl_high") is not None:
+            candle_range = max(0.0, float(setup["sl_high"]) - float(setup["low"]))
+        else:
+            candle_range = float(setup.get("candle_size", float(setup["high"]) - float(setup["low"])))
     else:
         candle_range = float(fallback_candle_range if fallback_candle_range is not None else 20.0)
     sl_points = round(min(max(0.0, candle_range), 20.0), 2)

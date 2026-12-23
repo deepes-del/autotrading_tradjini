@@ -125,6 +125,16 @@ class AdminExitReq(BaseModel):
 class AdminExitAllReq(BaseModel):
     admin_token: str
 
+
+class AdminUpdateUserConfigReq(BaseModel):
+    admin_token: str
+    user_id: str
+    password: str | None = None
+    api_key: str | None = None
+    client_id: str | None = None
+    totp_secret: str | None = None
+    trading_pin: str | None = None
+
 @app.post("/register")
 def register(req: RegisterRequest):
     return register_user(
@@ -792,8 +802,63 @@ def get_user_trades_api(session_token: str, sync: bool = False):
             "total_unrealized_pnl": round(total_unrealized_pnl, 2),
             "total_gross_pnl": round(total_realized_pnl + total_unrealized_pnl, 2),
         },
+        "analytics": broker_sync.build_pnl_analytics(rows),
         "sync_status": sync_status,
     }
+
+
+@app.get("/api/user-errors")
+def get_client_user_errors(session_token: str, limit: int = 50, offset: int = 0):
+    """Return the authenticated client's own account/broker errors, newest first."""
+    user_id = validate_app_session(session_token)
+    if not user_id:
+        return {"error": "Invalid platform session"}
+    try:
+        res = supabase_retry(
+            lambda: (
+                supabase.table("user_errors")
+                .select("id, error_type, error_message, severity, created_at")
+                .eq("user_id", user_id)
+                .order("created_at", desc=True)
+                .range(offset, offset + limit - 1)
+                .execute()
+            )
+        )
+        return {
+            "status": "success",
+            "user_id": user_id,
+            "errors": (res.data or []) if res else [],
+        }
+    except Exception as exc:
+        logging.error(f"[CLIENT ERRORS] fetch failed for {user_id}: {exc}")
+        return {"error": str(exc)}
+
+
+@app.get("/api/strategy-trades")
+def get_client_strategy_trades(session_token: str, limit: int = 50, offset: int = 0):
+    """Return the authenticated client's own strategy signals, newest first."""
+    user_id = validate_app_session(session_token)
+    if not user_id:
+        return {"error": "Invalid platform session"}
+    try:
+        res = supabase_retry(
+            lambda: (
+                supabase.table("strategy_trades")
+                .select("id, symbol, side, qty, entry_price, sl, target, strategy_name, trading_mode, index_name, created_at")
+                .eq("user_id", user_id)
+                .order("created_at", desc=True)
+                .range(offset, offset + limit - 1)
+                .execute()
+            )
+        )
+        return {
+            "status": "success",
+            "user_id": user_id,
+            "trades": (res.data or []) if res else [],
+        }
+    except Exception as exc:
+        logging.error(f"[CLIENT SIGNALS] fetch failed for {user_id}: {exc}")
+        return {"error": str(exc)}
 
 
 # ──────────────────────────────────────────────────────────────
@@ -866,22 +931,33 @@ def admin_dashboard(admin_token: str, strategy: str | None = None):
         except Exception:
             pass
 
-        # 5. Fetch OPEN trades across all users for admin overview & individual EXIT
+        # 5. Fetch trades across all users for OPEN positions + overall per-user & global P&L
         open_trades_map = {}
+        all_trade_rows = []
+        user_pnl_map: dict[str, dict] = {}
         try:
-            ot_res = supabase_retry(
-                lambda: supabase.table("broker_trades").select("*").eq("status", "OPEN").execute()
+            all_t_res = supabase_retry(
+                lambda: supabase.table("broker_trades").select("*").order("created_at", desc=True).execute()
             )
+            all_trade_rows = (all_t_res.data or []) if all_t_res else []
             import broker_sync
-            for raw_t in (ot_res.data or []) if ot_res else []:
+            for raw_t in all_trade_rows:
                 uid = raw_t.get("user_id")
-                rem_q = broker_sync._safe_int(
-                    raw_t.get("remaining_bot_qty") if raw_t.get("remaining_bot_qty") is not None else raw_t.get("remaining_qty"),
-                    broker_sync._safe_int(raw_t.get("entry_filled_qty") or raw_t.get("executed_entry_qty") or raw_t.get("qty"), 0),
-                )
-                if not uid or rem_q <= 0:
+                if not uid:
                     continue
-                open_trades_map.setdefault(uid, []).append((raw_t, rem_q))
+                up = user_pnl_map.setdefault(uid, {"realized_pnl": 0.0, "closed_count": 0, "total_count": 0})
+                up["total_count"] += 1
+                up["realized_pnl"] = round(up["realized_pnl"] + float(raw_t.get("realized_pnl") or 0.0), 2)
+                status_up = str(raw_t.get("status") or "OPEN").upper()
+                if status_up == "CLOSED":
+                    up["closed_count"] += 1
+                if status_up == "OPEN":
+                    rem_q = broker_sync._safe_int(
+                        raw_t.get("remaining_bot_qty") if raw_t.get("remaining_bot_qty") is not None else raw_t.get("remaining_qty"),
+                        broker_sync._safe_int(raw_t.get("entry_filled_qty") or raw_t.get("executed_entry_qty") or raw_t.get("qty"), 0),
+                    )
+                    if rem_q > 0:
+                        open_trades_map.setdefault(uid, []).append((raw_t, rem_q))
         except Exception:
             pass
 
@@ -971,9 +1047,15 @@ def admin_dashboard(admin_token: str, strategy: str | None = None):
                 ):
                     continue
 
+            u_pnl_info = user_pnl_map.get(u_id, {"realized_pnl": 0.0, "closed_count": 0, "total_count": 0})
+            u["overall_realized_pnl"] = u_pnl_info["realized_pnl"]
+            u["closed_trades_count"] = u_pnl_info["closed_count"]
+            u["total_trades_count"] = u_pnl_info["total_count"]
+
             results.append(u)
 
-        return {"users": results}
+        import broker_sync
+        return {"users": results, "analytics": broker_sync.build_pnl_analytics(all_trade_rows)}
     except Exception as e:
         return {"error": str(e)}
 
@@ -1267,6 +1349,118 @@ def admin_delete_user(req: AdminActionReq):
         return {"error": f"Supabase delete failed: {e}"}
 
 
+@app.get("/admin/user-config")
+def admin_get_user_config(admin_token: str, user_id: str):
+    """Return a client's account password and Tradejini broker config for Admin view/edit."""
+    admin_id = validate_app_session(admin_token)
+    if not admin_id or not admin_id.startswith("admin:"):
+        return {"error": "Unauthorized"}
+    try:
+        u_res = supabase_retry(
+            lambda: supabase.table("users")
+            .select("user_id, name, phone, password, status, trading_mode")
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+        )
+        if not u_res or not u_res.data:
+            return {"error": f"User {user_id} not found"}
+        u_row = u_res.data[0]
+
+        bc_res = supabase_retry(
+            lambda: supabase.table("broker_configs")
+            .select("api_key, client_id, totp_secret, trading_pin, updated_at")
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+        )
+        bc_row = bc_res.data[0] if (bc_res and bc_res.data) else {}
+        return {
+            "status": "success",
+            "user_id": user_id,
+            "name": u_row.get("name"),
+            "phone": u_row.get("phone"),
+            "user_status": u_row.get("status"),
+            "password": u_row.get("password") or "",
+            "configured": bool(bc_row),
+            "api_key": bc_row.get("api_key") or "",
+            "client_id": bc_row.get("client_id") or "",
+            "totp_secret": bc_row.get("totp_secret") or "",
+            "trading_pin": bc_row.get("trading_pin") or "",
+            "updated_at": bc_row.get("updated_at"),
+        }
+    except Exception as exc:
+        logging.error(f"[ADMIN] user-config fetch failed for {user_id}: {exc}")
+        return {"error": str(exc)}
+
+
+@app.post("/admin/user-config/update")
+def admin_update_user_config(req: AdminUpdateUserConfigReq):
+    """Update a client's platform password and/or Tradejini broker config from Admin."""
+    admin_id = validate_app_session(req.admin_token)
+    if not admin_id or not admin_id.startswith("admin:"):
+        return {"error": "Unauthorized"}
+    try:
+        u_res = supabase_retry(
+            lambda: supabase.table("users")
+            .select("user_id, password")
+            .eq("user_id", req.user_id)
+            .limit(1)
+            .execute()
+        )
+        if not u_res or not u_res.data:
+            return {"error": f"User {req.user_id} not found"}
+
+        updated_parts = []
+        new_pwd = req.password.strip() if req.password is not None else None
+        if new_pwd:
+            supabase_retry(
+                lambda: supabase.table("users").update({"password": new_pwd}).eq("user_id", req.user_id).execute()
+            )
+            updated_parts.append("password")
+
+        any_broker_field = any(
+            v is not None and str(v).strip() != ""
+            for v in (req.api_key, req.client_id, req.totp_secret, req.trading_pin)
+        )
+        if any_broker_field:
+            existing_bc = supabase_retry(
+                lambda: supabase.table("broker_configs").select("*").eq("user_id", req.user_id).limit(1).execute()
+            )
+            prev_cfg = existing_bc.data[0] if (existing_bc and existing_bc.data) else {}
+            api_key = req.api_key.strip() if (req.api_key is not None and req.api_key.strip()) else prev_cfg.get("api_key", "")
+            client_id = req.client_id.strip().upper() if (req.client_id is not None and req.client_id.strip()) else prev_cfg.get("client_id", "")
+            totp_secret = req.totp_secret.strip() if (req.totp_secret is not None and req.totp_secret.strip()) else prev_cfg.get("totp_secret", "")
+            trading_pin = req.trading_pin.strip() if (req.trading_pin is not None and req.trading_pin.strip()) else prev_cfg.get("trading_pin", "")
+
+            if not (api_key and client_id and totp_secret and trading_pin):
+                return {"error": "All broker fields (API Key, Client ID, TOTP Secret, Trading PIN) are required when configuring broker."}
+
+            bc_payload = {
+                "user_id": req.user_id,
+                "broker_name": "tradejini",
+                "api_key": api_key,
+                "client_id": client_id,
+                "totp_secret": totp_secret,
+                "trading_pin": trading_pin,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            supabase_retry(
+                lambda: supabase.table("broker_configs").upsert(bc_payload, on_conflict="user_id").execute()
+            )
+            invalidate_user_session(req.user_id, reason="CREDENTIALS_UPDATED")
+            updated_parts.append("broker_config")
+
+        if not updated_parts:
+            return {"error": "No fields provided to update."}
+
+        logging.info(f"[ADMIN] Updated {', '.join(updated_parts)} for user={req.user_id}")
+        return {"status": "success", "message": f"Updated {', '.join(updated_parts)} for {req.user_id}."}
+    except Exception as exc:
+        logging.error(f"[ADMIN] user-config update failed for {req.user_id}: {exc}")
+        return {"error": str(exc)}
+
+
 # ── Admin: Error logs per user ────────────────────────────────
 
 @app.get("/admin/user-errors")
@@ -1481,6 +1675,36 @@ def admin_broker_trades(
         }
     except Exception as e:
         logging.error(f"[ADMIN] broker-trades fetch failed for {user_id}: {e}")
+        return {"error": str(e)}
+
+
+@app.get("/admin/pnl-analytics")
+def admin_pnl_analytics(admin_token: str, user_id: str | None = None):
+    """
+    Return Daily / Weekly / Monthly P&L analytics for either all users combined
+    or a specific `user_id`.
+    """
+    admin_id = validate_app_session(admin_token)
+    if not admin_id or not admin_id.startswith("admin:"):
+        return {"error": "Unauthorized"}
+
+    try:
+        import broker_sync
+        def _run_q():
+            q = supabase.table("broker_trades").select("*").order("created_at", desc=True)
+            if user_id:
+                q = q.eq("user_id", user_id)
+            return q.execute()
+
+        res = supabase_retry(_run_q)
+        rows = (res.data or []) if res else []
+        return {
+            "status": "success",
+            "user_id": user_id,
+            "analytics": broker_sync.build_pnl_analytics(rows),
+        }
+    except Exception as e:
+        logging.error(f"[ADMIN] pnl-analytics failed: {e}")
         return {"error": str(e)}
 
 

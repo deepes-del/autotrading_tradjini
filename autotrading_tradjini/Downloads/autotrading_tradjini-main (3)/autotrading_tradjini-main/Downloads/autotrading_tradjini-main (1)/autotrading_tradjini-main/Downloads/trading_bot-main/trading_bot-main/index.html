@@ -856,6 +856,19 @@
         </div>
       </div>
 
+      <div class="divider"><hr><span>P&amp;L PERFORMANCE CHARTS</span><hr></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+        <div style="font-size:.78rem;color:#94a3b8" id="client-pnl-periods">Today: ₹0.00 · Week: ₹0.00 · Month: ₹0.00 · Win Rate: 0%</div>
+        <div style="display:flex;gap:6px">
+          <button class="btn btn-ghost" id="c-chart-btn-daily" style="width:auto;padding:4px 10px;font-size:.75rem;border-color:#2563eb;color:#fff;background:#2563eb" onclick="setClientChartMode('daily')">Daily</button>
+          <button class="btn btn-ghost" id="c-chart-btn-weekly" style="width:auto;padding:4px 10px;font-size:.75rem" onclick="setClientChartMode('weekly')">Weekly</button>
+          <button class="btn btn-ghost" id="c-chart-btn-monthly" style="width:auto;padding:4px 10px;font-size:.75rem" onclick="setClientChartMode('monthly')">Monthly</button>
+        </div>
+      </div>
+      <div id="client-pnl-chart" style="background:#0a0e17;border:1px solid #1e293b;border-radius:10px;padding:10px;min-height:175px;overflow-x:auto;margin-bottom:14px">
+        <div class="trades-empty">No closed trades yet</div>
+      </div>
+
       <div class="divider"><hr><span>OPEN POSITIONS</span><hr></div>
       <div class="trades-table-wrap" id="open-trades-wrap">
         <div class="trades-empty">No open positions</div>
@@ -864,6 +877,16 @@
       <div class="divider"><hr><span>TRADE HISTORY</span><hr></div>
       <div class="trades-table-wrap" id="trade-history-wrap" style="max-height:260px;overflow-y:auto">
         <div class="trades-empty">No closed trades yet</div>
+      </div>
+
+      <div class="divider"><hr><span>STRATEGY SIGNALS</span><hr></div>
+      <div class="trades-table-wrap" id="client-signals-wrap" style="max-height:220px;overflow-y:auto">
+        <div class="trades-empty">No strategy signals yet</div>
+      </div>
+
+      <div class="divider"><hr><span>ACCOUNT ERRORS</span><hr></div>
+      <div class="trades-table-wrap" id="client-errors-wrap" style="max-height:220px;overflow-y:auto">
+        <div class="trades-empty">No account errors</div>
       </div>
     </div>
   </div>
@@ -1402,6 +1425,59 @@
       await fetchTrades(false);
     }
 
+    let clientAnalyticsCache = null;
+    let clientChartMode = 'daily';
+
+    function setClientChartMode(mode) {
+      clientChartMode = mode;
+      ['daily', 'weekly', 'monthly'].forEach(m => {
+        const b = document.getElementById(`c-chart-btn-${m}`);
+        if (!b) return;
+        const active = (m === mode);
+        b.style.background = active ? '#2563eb' : '';
+        b.style.borderColor = active ? '#2563eb' : '';
+        b.style.color = active ? '#fff' : '';
+      });
+      if (clientAnalyticsCache) {
+        renderClientPnlChart(clientAnalyticsCache[mode] || []);
+      }
+    }
+
+    function renderClientPnlChart(series) {
+      const box = document.getElementById('client-pnl-chart');
+      if (!box) return;
+      if (!series || !series.length) {
+        box.innerHTML = '<div class="trades-empty">No closed trades for this period yet</div>';
+        return;
+      }
+      const maxAbs = Math.max(100, ...series.map(d => Math.abs(Number(d.pnl || 0))));
+      const barW = Math.max(30, Math.floor(540 / Math.max(series.length, 1)));
+      const svgW = Math.max(580, series.length * (barW + 14) + 50);
+      const svgH = 165;
+      const zeroY = 84;
+      const maxBarH = 58;
+      const bars = series.map((d, idx) => {
+        const val = Number(d.pnl || 0);
+        const h = Math.max(3, Math.round((Math.abs(val) / maxAbs) * maxBarH));
+        const x = 26 + idx * (barW + 14);
+        const y = val >= 0 ? (zeroY - h) : zeroY;
+        const color = val >= 0 ? '#10b981' : '#f43f5e';
+        const valText = `${val >= 0 ? '+' : '-'}₹${Math.abs(val).toFixed(0)}`;
+        const valY = val >= 0 ? (y - 5) : (y + h + 11);
+        return `
+          <g>
+            <title>${escapeHtml(d.label)}: ${formatInr(val)} (${d.trades} trades)</title>
+            <rect x="${x}" y="${y}" width="${barW}" height="${h}" rx="4" fill="${color}" opacity="0.9"></rect>
+            <text x="${x + barW/2}" y="${valY}" text-anchor="middle" font-size="10" fill="${color}" font-weight="600">${escapeHtml(valText)}</text>
+            <text x="${x + barW/2}" y="${svgH - 7}" text-anchor="middle" font-size="10" fill="#94a3b8">${escapeHtml(d.label)}</text>
+          </g>`;
+      }).join('');
+      box.innerHTML = `<svg width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}" style="display:block;min-width:100%">
+        <line x1="16" y1="${zeroY}" x2="${svgW - 16}" y2="${zeroY}" stroke="#334155" stroke-dasharray="3,3"></line>
+        ${bars}
+      </svg>`;
+    }
+
     async function fetchTrades(sync = false) {
       if (!sessionToken) return;
       const botCard = document.getElementById('bot-card');
@@ -1445,6 +1521,16 @@
         const realVal = Number(sum.total_realized_pnl || 0);
         realEl.textContent = formatInr(realVal);
         realEl.className = 'pv ' + (realVal > 0 ? 'pnl-pos' : (realVal < 0 ? 'pnl-neg' : ''));
+
+        if (data.analytics) {
+          clientAnalyticsCache = data.analytics;
+          const as = data.analytics.summary || {};
+          const pEl = document.getElementById('client-pnl-periods');
+          if (pEl) {
+            pEl.textContent = `Today: ${formatInr(as.today_pnl || 0)} · Week: ${formatInr(as.week_pnl || 0)} · Month: ${formatInr(as.month_pnl || 0)} · Win Rate: ${as.win_rate || 0}%`;
+          }
+          renderClientPnlChart(data.analytics[clientChartMode] || []);
+        }
 
         // Open Positions
         const openWrap = document.getElementById('open-trades-wrap');
@@ -1525,6 +1611,76 @@
         }
       } catch (e) {
         console.error('Fetch trades failed', e);
+      }
+      fetchClientSignals();
+      fetchClientErrors();
+    }
+
+    async function fetchClientSignals() {
+      if (!sessionToken) return;
+      const wrap = document.getElementById('client-signals-wrap');
+      if (!wrap) return;
+      try {
+        const res = await fetch(`/api/strategy-trades?session_token=${sessionToken}&limit=50`);
+        const data = await res.json();
+        if (data.status !== 'success') return;
+        const rows = data.trades || [];
+        if (!rows.length) {
+          wrap.innerHTML = '<div class="trades-empty">No strategy signals yet</div>';
+          return;
+        }
+        const trs = rows.map(t => {
+          const ts = t.created_at ? new Date(t.created_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }) : '--';
+          const strat = t.strategy_name || '—';
+          const mode = (t.trading_mode || 'BUYER').toUpperCase();
+          return `<tr>
+            <td style="color:#94a3b8;font-size:.76rem">${escapeHtml(ts)}</td>
+            <td><strong>${escapeHtml(t.symbol || '—')}</strong><br><small style="color:#64748b">${escapeHtml(strat)}${t.index_name ? ' · ' + escapeHtml(t.index_name) : ''}</small></td>
+            <td><span class="pill ${mode === 'SELLER' ? 'pill-warn' : 'pill-ok'}">${escapeHtml(mode)} (${escapeHtml(t.side || 'BUY')})</span></td>
+            <td>${t.qty ?? '—'}</td>
+            <td>₹${Number(t.entry_price || 0).toFixed(2)}</td>
+            <td style="font-size:.76rem">₹${Number(t.sl || 0).toFixed(2)} / ₹${Number(t.target || 0).toFixed(2)}</td>
+          </tr>`;
+        }).join('');
+        wrap.innerHTML = `<table class="trades-table">
+          <thead><tr><th>Time (IST)</th><th>Symbol / Strategy</th><th>Side</th><th>Qty</th><th>Entry</th><th>SL / Target</th></tr></thead>
+          <tbody>${trs}</tbody>
+        </table>`;
+      } catch (e) {
+        console.error('Fetch signals failed', e);
+      }
+    }
+
+    async function fetchClientErrors() {
+      if (!sessionToken) return;
+      const wrap = document.getElementById('client-errors-wrap');
+      if (!wrap) return;
+      try {
+        const res = await fetch(`/api/user-errors?session_token=${sessionToken}&limit=50`);
+        const data = await res.json();
+        if (data.status !== 'success') return;
+        const rows = data.errors || [];
+        if (!rows.length) {
+          wrap.innerHTML = '<div class="trades-empty">✅ No account errors recorded</div>';
+          return;
+        }
+        const trs = rows.map(e => {
+          const ts = e.created_at ? new Date(e.created_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }) : '--';
+          const sev = String(e.severity || 'ERROR').toUpperCase();
+          const pillCls = (sev === 'CRITICAL' || sev === 'ERROR') ? 'pill-err' : (sev === 'WARNING' ? 'pill-warn' : '');
+          return `<tr>
+            <td style="color:#94a3b8;font-size:.76rem">${escapeHtml(ts)}</td>
+            <td><span class="pill ${pillCls}">${escapeHtml(sev)}</span></td>
+            <td><strong>${escapeHtml(e.error_type || 'ERROR')}</strong></td>
+            <td style="color:#fca5a5">${escapeHtml(e.error_message || '')}</td>
+          </tr>`;
+        }).join('');
+        wrap.innerHTML = `<table class="trades-table">
+          <thead><tr><th>Time (IST)</th><th>Severity</th><th>Type</th><th>Message</th></tr></thead>
+          <tbody>${trs}</tbody>
+        </table>`;
+      } catch (e) {
+        console.error('Fetch errors failed', e);
       }
     }
     setInterval(() => fetchTrades(false), 30000);

@@ -1497,3 +1497,121 @@ def recover_state_on_startup() -> dict:
             logging.error(f"[RECOVERY] Error recovering user {uid}: {exc}", exc_info=True)
 
     return {"recovered_users": recovered_users, "closed_on_recovery": closed_on_recovery}
+
+
+def build_pnl_analytics(rows: list[dict]) -> dict:
+    """
+    Aggregate realized P&L across `broker_trades` rows into overall summary
+    plus IST-aligned daily (last 14 days), weekly (last 12 weeks), and monthly (last 12 months) series.
+    Works for either all users combined or a single user.
+    """
+    import pytz
+    ist = pytz.timezone("Asia/Kolkata")
+    now_ist = datetime.datetime.now(ist)
+    today_date = now_ist.date()
+    week_start_date = today_date - datetime.timedelta(days=today_date.weekday())
+    cur_month_key = today_date.strftime("%Y-%m")
+
+    overall_realized = 0.0
+    today_pnl = 0.0
+    week_pnl = 0.0
+    month_pnl = 0.0
+    total_trades = 0
+    closed_trades = 0
+    open_trades = 0
+    win_count = 0
+    loss_count = 0
+
+    daily_map: dict[str, dict] = {}
+    weekly_map: dict[str, dict] = {}
+    monthly_map: dict[str, dict] = {}
+
+    for row in (rows or []):
+        total_trades += 1
+        status_up = str(row.get("status") or "OPEN").upper()
+        if status_up == "OPEN":
+            open_trades += 1
+        else:
+            closed_trades += 1
+
+        pnl = float(row.get("realized_pnl") or 0.0)
+        overall_realized += pnl
+
+        # Only count closed or partially-realized trades in win/loss & time buckets
+        has_realized = (status_up == "CLOSED") or (abs(pnl) > 0.0)
+        if not has_realized:
+            continue
+
+        if status_up == "CLOSED":
+            if pnl > 0:
+                win_count += 1
+            elif pnl < 0:
+                loss_count += 1
+
+        ts_raw = row.get("closed_at") or row.get("entry_timestamp") or row.get("created_at")
+        dt_ist = None
+        if ts_raw:
+            try:
+                dt_parsed = datetime.datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
+                if dt_parsed.tzinfo is None:
+                    dt_parsed = dt_parsed.replace(tzinfo=datetime.timezone.utc)
+                dt_ist = dt_parsed.astimezone(ist)
+            except Exception:
+                dt_ist = None
+        if dt_ist is None:
+            dt_ist = now_ist
+
+        d_date = dt_ist.date()
+        d_key = d_date.isoformat()
+        w_date = d_date - datetime.timedelta(days=d_date.weekday())
+        w_key = w_date.isoformat()
+        m_key = d_date.strftime("%Y-%m")
+
+        if d_date == today_date:
+            today_pnl += pnl
+        if w_date == week_start_date:
+            week_pnl += pnl
+        if m_key == cur_month_key:
+            month_pnl += pnl
+
+        d_entry = daily_map.setdefault(d_key, {"key": d_key, "label": d_date.strftime("%d %b"), "pnl": 0.0, "trades": 0, "wins": 0})
+        d_entry["pnl"] = round(d_entry["pnl"] + pnl, 2)
+        d_entry["trades"] += 1
+        if pnl > 0:
+            d_entry["wins"] += 1
+
+        w_entry = weekly_map.setdefault(w_key, {"key": w_key, "label": f"W {w_date.strftime('%d %b')}", "pnl": 0.0, "trades": 0, "wins": 0})
+        w_entry["pnl"] = round(w_entry["pnl"] + pnl, 2)
+        w_entry["trades"] += 1
+        if pnl > 0:
+            w_entry["wins"] += 1
+
+        m_entry = monthly_map.setdefault(m_key, {"key": m_key, "label": d_date.strftime("%b %y"), "pnl": 0.0, "trades": 0, "wins": 0})
+        m_entry["pnl"] = round(m_entry["pnl"] + pnl, 2)
+        m_entry["trades"] += 1
+        if pnl > 0:
+            m_entry["wins"] += 1
+
+    daily_series = [daily_map[k] for k in sorted(daily_map.keys())][-14:]
+    weekly_series = [weekly_map[k] for k in sorted(weekly_map.keys())][-12:]
+    monthly_series = [monthly_map[k] for k in sorted(monthly_map.keys())][-12:]
+    decided = win_count + loss_count
+    win_rate = round((win_count / decided) * 100.0, 1) if decided > 0 else 0.0
+
+    return {
+        "summary": {
+            "overall_realized_pnl": round(overall_realized, 2),
+            "today_pnl": round(today_pnl, 2),
+            "week_pnl": round(week_pnl, 2),
+            "month_pnl": round(month_pnl, 2),
+            "total_trades": total_trades,
+            "closed_trades": closed_trades,
+            "open_trades": open_trades,
+            "win_count": win_count,
+            "loss_count": loss_count,
+            "win_rate": win_rate,
+        },
+        "daily": daily_series,
+        "weekly": weekly_series,
+        "monthly": monthly_series,
+    }
