@@ -41,13 +41,14 @@
     html, body {
       width: 100%;
       max-width: 100%;
-      overflow-x: hidden;
+      overflow-x: clip;
       background: var(--bg);
       color: var(--text);
       font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
       font-variant-numeric: tabular-nums;
       -webkit-tap-highlight-color: transparent;
-      overscroll-behavior-y: contain;
+      -webkit-overflow-scrolling: touch;
+      touch-action: pan-y;
     }
 
     body { min-height: 100vh; }
@@ -425,6 +426,73 @@
     .client-kv .k { font-size: .64rem; color: var(--dim); text-transform: uppercase; }
     .client-kv .v { font-weight: 600; margin-top: 2px; }
     .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    .client-actions-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 7px;
+    }
+    .client-actions-grid .btn { width: 100%; min-height: 40px; font-size: .76rem; padding: 6px 8px; }
+    .clients-toolbar {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .search-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+    .search-wrap input {
+      margin-bottom: 0;
+      padding-left: 36px;
+      padding-right: 36px;
+      min-height: 42px;
+      font-size: .9rem;
+    }
+    .search-ico {
+      position: absolute;
+      left: 12px;
+      color: var(--dim);
+      font-size: .9rem;
+      pointer-events: none;
+    }
+    .search-clear {
+      position: absolute;
+      right: 8px;
+      background: none;
+      border: none;
+      color: var(--muted);
+      font-size: .95rem;
+      cursor: pointer;
+      padding: 4px 8px;
+      display: none;
+    }
+    .filter-chips {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding-bottom: 2px;
+      -webkit-overflow-scrolling: touch;
+    }
+    .filter-chip {
+      flex-shrink: 0;
+      min-height: 34px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--muted);
+      font-size: .74rem;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .filter-chip.active {
+      background: var(--emerald-soft);
+      border-color: rgba(16, 185, 129, 0.45);
+      color: var(--emerald);
+    }
 
     /* Desktop Table hidden on mobile */
     .desktop-table-wrap { display: none; }
@@ -691,13 +759,28 @@
           <section id="adm-tab-clients" class="hidden">
             <div class="card">
               <div class="card-header">
-                <span class="section-title">Clients</span>
+                <span class="section-title">Clients <span id="clients-count-pill" style="color:var(--text);font-weight:800"></span></span>
                 <select id="strategy-filter" onchange="fetchUsers()" style="width:auto;min-height:38px;margin-bottom:0;padding:6px 12px;font-size:.82rem">
                   <option value="">All Strategies</option>
                   <option value="strategy_one">Strategy 1</option>
                   <option value="strategy_two">Strategy 2</option>
                   <option value="strategy_three">Strategy 3</option>
                 </select>
+              </div>
+
+              <div class="clients-toolbar">
+                <div class="search-wrap">
+                  <span class="search-ico">🔍</span>
+                  <input type="search" id="client-search-input" placeholder="Search name, user ID, or phone..." oninput="onClientSearchInput()">
+                  <button type="button" id="client-search-clear" class="search-clear" onclick="clearClientSearch()">✕</button>
+                </div>
+                <div class="filter-chips" id="client-status-chips">
+                  <button type="button" class="filter-chip active" data-status="all" onclick="setClientStatusFilter('all')">All (0)</button>
+                  <button type="button" class="filter-chip" data-status="running" onclick="setClientStatusFilter('running')">🟢 Running (0)</button>
+                  <button type="button" class="filter-chip" data-status="approved" onclick="setClientStatusFilter('approved')">Approved (0)</button>
+                  <button type="button" class="filter-chip" data-status="pending" onclick="setClientStatusFilter('pending')">Pending (0)</button>
+                  <button type="button" class="filter-chip" data-status="blocked" onclick="setClientStatusFilter('blocked')">Blocked (0)</button>
+                </div>
               </div>
 
               <!-- Mobile Client Cards -->
@@ -1086,10 +1169,24 @@ async function fetchUsers() {
       renderPnlSvgChart('global-pnl-chart', data.analytics[globalChartMode] || []);
     }
 
-    const users = data.users || [];
+    allUsersCache = data.users || [];
+    const users = allUsersCache;
     const totalClients = users.length;
     const activeClients = users.filter(u => u.status === 'approved').length;
     const runningBots = users.filter(u => u.bot_running).length;
+    const pendingClients = users.filter(u => u.status === 'pending').length;
+    const blockedClients = users.filter(u => u.status === 'blocked').length;
+
+    // Update status filter chip counts
+    const chipBox = document.getElementById('client-status-chips');
+    if (chipBox) {
+      const counts = { all: totalClients, running: runningBots, approved: activeClients, pending: pendingClients, blocked: blockedClients };
+      chipBox.querySelectorAll('.filter-chip').forEach(btn => {
+        const st = btn.getAttribute('data-status');
+        const label = st === 'all' ? 'All' : (st === 'running' ? '🟢 Running' : st.charAt(0).toUpperCase() + st.slice(1));
+        btn.textContent = `${label} (${counts[st] ?? 0})`;
+      });
+    }
     let totalOpenTrades = 0;
     const openTradesFeed = [];
 
@@ -1134,114 +1231,162 @@ async function fetchUsers() {
       }
     }
 
-    const tbody = document.getElementById('users-table');
-    const mobileCards = document.getElementById('users-cards-mobile');
-    if (!users.length) {
-      if (tbody) tbody.innerHTML = '<tr><td colspan="8" class="empty-state"><span>👤</span>No users match this filter</td></tr>';
-      if (mobileCards) mobileCards.innerHTML = '<div class="empty-state"><span>👤</span>No users match this filter</div>';
-      return;
-    }
-
-    const mobileHtmlList = [];
-    const tableHtmlList = [];
-
-    users.forEach(u => {
-      const approveBtn  = (u.status === 'pending' || u.status === 'blocked') ? `<button class="btn btn-success btn-sm" onclick="approveUser('${u.user_id}')">${u.status === 'blocked' ? '✅ Unblock' : '✅ Approve'}</button>` : '';
-      const blockBtn    = u.status === 'approved' ? `<button class="btn btn-warn btn-sm" onclick="disapproveUser('${u.user_id}')">🚫 Block</button>` : '';
-      const botBtn      = u.bot_running
-        ? `<button class="btn btn-danger btn-sm" onclick="stopBot('${u.user_id}')">⏹ Stop</button>`
-        : (u.status!=='blocked' ? `<button class="btn btn-primary btn-sm" onclick="startBot('${u.user_id}')">▶ Start</button>` : '');
-      const openList = Array.isArray(u.open_trades) && u.open_trades.length ? u.open_trades : (u.open_trade ? [u.open_trade] : []);
-      const detailBtn   = `<button class="btn btn-ghost btn-sm" onclick="openDetail('${u.user_id}','${escHtml(u.name)}')">🔍 View</button>`;
-      const configBtn   = `<button class="btn btn-ghost btn-sm" onclick="openConfigModal('${u.user_id}','${escHtml(u.name)}')">🔑 Config</button>`;
-      const deleteBtn   = `<button class="btn btn-danger btn-sm" onclick="deleteUser('${u.user_id}','${escHtml(u.name)}')">🗑</button>`;
-      const botStatusStr = u.bot_running ? '🟢 Running' : '⚫ Idle';
-      const effStrat = u.strategy || u.active_strategy || u.configured_strategy || '';
-      let stratName = '—';
-      if (effStrat === 'strategy_one') stratName = 'Strategy 1';
-      else if (effStrat === 'strategy_two') stratName = 'Strategy 2';
-      else if (effStrat === 'strategy_three') stratName = 'Strategy 3';
-      else if (effStrat === 'strategy_two_and_three') stratName = 'Strategy 2 + Strategy 3';
-      else if (effStrat) stratName = effStrat;
-      const tMode = (u.active_trading_mode || u.configured_trading_mode || u.trading_mode || 'BUYER').toUpperCase();
-      const modeBadge = `<span class="badge" style="margin-top:4px;background:${tMode === 'SELLER' ? '#2d1f00' : '#002d1f'};color:${tMode === 'SELLER' ? '#fbbf24' : '#10b981'}">${tMode}</span>`;
-
-      let openPosHtml = '<span style="color:#475569">No open position</span>';
-      if (openList.length) {
-        openPosHtml = openList.map((ot, oi) => {
-          const idxLtpStr = ot.current_index_ltp != null ? Number(ot.current_index_ltp).toFixed(2) : '—';
-          const idxSlStr  = ot.index_sl != null ? Number(ot.index_sl).toFixed(2) : '—';
-          const idxTgtStr = ot.index_target != null ? Number(ot.index_target).toFixed(2) : '—';
-          const origStratRaw = ot.strategy_name || effStrat || '';
-          const origStratLabel = origStratRaw === 'strategy_three' ? 'Strategy 3' : (origStratRaw === 'strategy_two' ? 'Strategy 2' : (origStratRaw === 'strategy_one' ? 'Strategy 1' : origStratRaw));
-          const origBadge = origStratLabel ? `<span class="badge" style="background:#1e293b;color:#93c5fd">${escHtml(origStratLabel)}</span>` : '';
-          const otMode = String(ot.trading_mode || tMode || 'BUYER').toUpperCase();
-          const otSide = String(ot.entry_side || (otMode === 'SELLER' ? 'SELL' : 'BUY')).toUpperCase();
-          const otModeBadge = `<span class="badge" style="background:${otMode === 'SELLER' ? '#2d1f00' : '#002d1f'};color:${otMode === 'SELLER' ? '#fbbf24' : '#10b981'}">${escHtml(otMode)} (${escHtml(otSide)})</span>`;
-          const divider = oi > 0 ? 'border-top:1px solid #1e293b;padding-top:6px;margin-top:6px;' : '';
-          return `
-            <div style="font-size:.78rem;line-height:1.45;${divider}">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-                <span><strong>${escHtml(ot.symbol)}</strong> ${origBadge} ${otModeBadge} <span class="badge badge-open">${escHtml(ot.status)}</span> (Qty: ${ot.remaining_qty})</span>
-                <button class="btn btn-danger btn-sm" style="min-height:28px;padding:3px 8px;font-size:.72rem" onclick="exitClientTrade('${u.user_id}','${escHtml(u.name)}','${escHtml(ot.symbol)}','${escHtml(ot.trade_id)}',${ot.remaining_qty || 0})">🛑 EXIT</button>
-              </div>
-              <span style="color:#94a3b8">Opt Entry: ₹${ot.entry_price ?? '—'} · Idx Entry: ${ot.index_entry_price ?? '—'} · Idx LTP: ${idxLtpStr}</span><br>
-              <span style="color:#94a3b8">SL: ${idxSlStr} · Tgt: ${idxTgtStr}</span>
-            </div>`;
-        }).join('');
-      }
-
-      const brokerStatus = u.broker_configured
-        ? `<span class="badge badge-approved">Configured</span>`
-        : `<span class="badge badge-blocked">Not Set</span>`;
-      const overallPnlVal = Number(u.overall_realized_pnl || 0);
-      const overallPnlCls = overallPnlVal >= 0 ? 'pnl-positive' : 'pnl-negative';
-      const overallPnlHtml = `<span class="${overallPnlCls}">${fmtInr(overallPnlVal)}</span><br><small style="color:#64748b">${u.closed_trades_count ?? 0} closed</small>`;
-
-      const optSelHtml = u.option_selection
-        ? (u.option_selection.selected_symbol
-            ? `<br><small style="color:#86efac">Opt: ${escHtml(u.option_selection.selected_symbol)} @ ₹${Number(u.option_selection.selected_ltp || 0).toFixed(2)}</small>`
-            : (u.option_selection.failure_reason ? `<br><small style="color:#fca5a5">Opt Err: ${escHtml(u.option_selection.failure_reason)}</small>` : ''))
-        : '';
-
-      tableHtmlList.push(`<tr>
-        <td class="mono">${u.user_id}</td>
-        <td>${escHtml(u.name)}<br><small style="color:#64748b">${escHtml(u.phone)}</small></td>
-        <td><span class="badge badge-${u.status}">${u.status.toUpperCase()}</span><br>${botStatusStr}</td>
-        <td>${escHtml(stratName)}<br>${modeBadge}${optSelHtml}</td>
-        <td>${overallPnlHtml}</td>
-        <td>${openPosHtml}</td>
-        <td>${brokerStatus}</td>
-        <td><div class="actions">${approveBtn}${blockBtn}${botBtn}${detailBtn}${configBtn}${deleteBtn}</div></td>
-      </tr>`);
-
-      mobileHtmlList.push(`
-        <div class="client-card">
-          <div class="client-card-top">
-            <div>
-              <div style="font-weight:700;font-size:.96rem">${escHtml(u.name)}</div>
-              <div class="mono">${escHtml(u.user_id)} · ${escHtml(u.phone)}</div>
-            </div>
-            <div style="text-align:right">
-              <span class="badge badge-${u.status}">${u.status.toUpperCase()}</span>
-              <div style="font-size:.74rem;margin-top:4px">${botStatusStr}</div>
-            </div>
-          </div>
-          <div class="client-kv-grid">
-            <div class="client-kv"><div class="k">Strategy / Mode</div><div class="v">${escHtml(stratName)} · ${tMode}</div></div>
-            <div class="client-kv"><div class="k">Overall P&amp;L</div><div class="v ${overallPnlCls}">${fmtInr(overallPnlVal)} (${u.closed_trades_count ?? 0})</div></div>
-            <div class="client-kv"><div class="k">Broker</div><div class="v">${u.broker_configured ? 'Configured' : 'Not Set'}</div></div>
-            <div class="client-kv"><div class="k">Open Pos</div><div class="v">${openList.length}</div></div>
-          </div>
-          ${openList.length ? `<div style="margin-bottom:10px">${openPosHtml}</div>` : ''}
-          <div class="actions">${approveBtn}${blockBtn}${botBtn}${detailBtn}${configBtn}${deleteBtn}</div>
-        </div>`);
-    });
-
-    if (tbody) tbody.innerHTML = tableHtmlList.join('');
-    if (mobileCards) mobileCards.innerHTML = mobileHtmlList.join('');
+    renderClientsList(true);
   } catch { showToast('Failed to fetch users', '#ef4444'); }
   if (icon) { icon.className = ''; icon.textContent = '↻'; }
+}
+
+let allUsersCache = [];
+let clientStatusFilter = 'all';
+let clientSearchQuery = '';
+
+function setClientStatusFilter(st) {
+  clientStatusFilter = st || 'all';
+  document.querySelectorAll('#client-status-chips .filter-chip').forEach(b => {
+    b.classList.toggle('active', b.getAttribute('data-status') === clientStatusFilter);
+  });
+  renderClientsList(false);
+}
+
+function onClientSearchInput() {
+  const inp = document.getElementById('client-search-input');
+  const clr = document.getElementById('client-search-clear');
+  clientSearchQuery = (inp ? inp.value : '').trim().toLowerCase();
+  if (clr) clr.style.display = clientSearchQuery ? 'inline-block' : 'none';
+  renderClientsList(false);
+}
+
+function clearClientSearch() {
+  const inp = document.getElementById('client-search-input');
+  if (inp) inp.value = '';
+  onClientSearchInput();
+}
+
+function renderClientsList(preserveScroll) {
+  const prevScrollY = preserveScroll ? window.scrollY : 0;
+  const tbody = document.getElementById('users-table');
+  const mobileCards = document.getElementById('users-cards-mobile');
+  const countPill = document.getElementById('clients-count-pill');
+
+  const filtered = allUsersCache.filter(u => {
+    if (clientStatusFilter === 'running' && !u.bot_running) return false;
+    else if (clientStatusFilter !== 'all' && clientStatusFilter !== 'running' && u.status !== clientStatusFilter) return false;
+    if (clientSearchQuery) {
+      const hay = `${u.name || ''} ${u.user_id || ''} ${u.phone || ''}`.toLowerCase();
+      if (!hay.includes(clientSearchQuery)) return false;
+    }
+    return true;
+  });
+
+  if (countPill) countPill.textContent = `(${filtered.length})`;
+
+  if (!filtered.length) {
+    if (tbody) tbody.innerHTML = '<tr><td colspan="8" class="empty-state"><span>👤</span>No users match this filter</td></tr>';
+    if (mobileCards) mobileCards.innerHTML = '<div class="empty-state"><span>👤</span>No users match this filter</div>';
+    return;
+  }
+
+  const mobileHtmlList = [];
+  const tableHtmlList = [];
+
+  filtered.forEach(u => {
+    const approveBtn  = (u.status === 'pending' || u.status === 'blocked') ? `<button class="btn btn-success btn-sm" onclick="approveUser('${u.user_id}')">${u.status === 'blocked' ? '✅ Unblock' : '✅ Approve'}</button>` : '';
+    const blockBtn    = u.status === 'approved' ? `<button class="btn btn-warn btn-sm" onclick="disapproveUser('${u.user_id}')">🚫 Block</button>` : '';
+    const botBtn      = u.bot_running
+      ? `<button class="btn btn-danger btn-sm" onclick="stopBot('${u.user_id}')">⏹ Stop</button>`
+      : (u.status !== 'blocked' ? `<button class="btn btn-primary btn-sm" onclick="startBot('${u.user_id}')">▶ Start</button>` : '');
+    const openList = Array.isArray(u.open_trades) && u.open_trades.length ? u.open_trades : (u.open_trade ? [u.open_trade] : []);
+    const detailBtn   = `<button class="btn btn-ghost btn-sm" onclick="openDetail('${u.user_id}','${escHtml(u.name)}')">🔍 View</button>`;
+    const configBtn   = `<button class="btn btn-ghost btn-sm" onclick="openConfigModal('${u.user_id}','${escHtml(u.name)}')">🔑 Config</button>`;
+    const deleteBtn   = `<button class="btn btn-danger btn-sm" onclick="deleteUser('${u.user_id}','${escHtml(u.name)}')">🗑 Delete</button>`;
+    const botStatusStr = u.bot_running ? '🟢 Running' : '⚫ Idle';
+    const effStrat = u.strategy || u.active_strategy || u.configured_strategy || '';
+    let stratName = '—';
+    if (effStrat === 'strategy_one') stratName = 'Strategy 1';
+    else if (effStrat === 'strategy_two') stratName = 'Strategy 2';
+    else if (effStrat === 'strategy_three') stratName = 'Strategy 3';
+    else if (effStrat === 'strategy_two_and_three') stratName = 'Strategy 2 + Strategy 3';
+    else if (effStrat) stratName = effStrat;
+    const tMode = (u.active_trading_mode || u.configured_trading_mode || u.trading_mode || 'BUYER').toUpperCase();
+    const modeBadge = `<span class="badge" style="margin-top:4px;background:${tMode === 'SELLER' ? '#2d1f00' : '#002d1f'};color:${tMode === 'SELLER' ? '#fbbf24' : '#10b981'}">${tMode}</span>`;
+
+    let openPosHtml = '<span style="color:#475569">No open position</span>';
+    if (openList.length) {
+      openPosHtml = openList.map((ot, oi) => {
+        const idxLtpStr = ot.current_index_ltp != null ? Number(ot.current_index_ltp).toFixed(2) : '—';
+        const idxSlStr  = ot.index_sl != null ? Number(ot.index_sl).toFixed(2) : '—';
+        const idxTgtStr = ot.index_target != null ? Number(ot.index_target).toFixed(2) : '—';
+        const origStratRaw = ot.strategy_name || effStrat || '';
+        const origStratLabel = origStratRaw === 'strategy_three' ? 'Strategy 3' : (origStratRaw === 'strategy_two' ? 'Strategy 2' : (origStratRaw === 'strategy_one' ? 'Strategy 1' : origStratRaw));
+        const origBadge = origStratLabel ? `<span class="badge" style="background:#1e293b;color:#93c5fd">${escHtml(origStratLabel)}</span>` : '';
+        const otMode = String(ot.trading_mode || tMode || 'BUYER').toUpperCase();
+        const otSide = String(ot.entry_side || (otMode === 'SELLER' ? 'SELL' : 'BUY')).toUpperCase();
+        const otModeBadge = `<span class="badge" style="background:${otMode === 'SELLER' ? '#2d1f00' : '#002d1f'};color:${otMode === 'SELLER' ? '#fbbf24' : '#10b981'}">${escHtml(otMode)} (${escHtml(otSide)})</span>`;
+        const divider = oi > 0 ? 'border-top:1px solid #1e293b;padding-top:6px;margin-top:6px;' : '';
+        return `
+          <div style="font-size:.78rem;line-height:1.45;${divider}">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <span><strong>${escHtml(ot.symbol)}</strong> ${origBadge} ${otModeBadge} <span class="badge badge-open">${escHtml(ot.status)}</span> (Qty: ${ot.remaining_qty ?? ot.qty ?? 0})</span>
+              <button class="btn btn-danger btn-sm" style="min-height:30px;padding:3px 9px;font-size:.72rem" onclick="exitClientTrade('${u.user_id}','${escHtml(u.name)}','${escHtml(ot.symbol)}','${escHtml(ot.trade_id)}',${ot.remaining_qty ?? ot.qty ?? 0})">🛑 EXIT</button>
+            </div>
+            <span style="color:#94a3b8">Opt Entry: ₹${ot.entry_price ?? '—'} · Idx Entry: ${ot.index_entry_price ?? ot.index_entry ?? '—'} · Idx LTP: ${idxLtpStr}</span><br>
+            <span style="color:#94a3b8">SL: ${idxSlStr} · Tgt: ${idxTgtStr}</span>
+          </div>`;
+      }).join('');
+    }
+
+    const brokerStatus = u.broker_configured
+      ? `<span class="badge badge-approved">Configured</span>`
+      : `<span class="badge badge-blocked">Not Set</span>`;
+    const overallPnlVal = Number(u.overall_realized_pnl ?? u.total_pnl ?? 0);
+    const overallPnlCls = overallPnlVal >= 0 ? 'pnl-positive' : 'pnl-negative';
+    const overallPnlHtml = `<span class="${overallPnlCls}">${fmtInr(overallPnlVal)}</span><br><small style="color:#64748b">${u.closed_trades_count ?? 0} closed</small>`;
+
+    const optSelHtml = u.option_selection
+      ? (u.option_selection.selected_symbol
+          ? `<br><small style="color:#86efac">Opt: ${escHtml(u.option_selection.selected_symbol)} @ ₹${Number(u.option_selection.selected_ltp || 0).toFixed(2)}</small>`
+          : (u.option_selection.failure_reason ? `<br><small style="color:#fca5a5">Opt Err: ${escHtml(u.option_selection.failure_reason)}</small>` : ''))
+      : '';
+
+    tableHtmlList.push(`<tr>
+      <td class="mono">${u.user_id}</td>
+      <td>${escHtml(u.name)}<br><small style="color:#64748b">${escHtml(u.phone)}</small></td>
+      <td><span class="badge badge-${u.status}">${u.status.toUpperCase()}</span><br>${botStatusStr}</td>
+      <td>${escHtml(stratName)}<br>${modeBadge}${optSelHtml}</td>
+      <td>${overallPnlHtml}</td>
+      <td>${openPosHtml}</td>
+      <td>${brokerStatus}</td>
+      <td><div class="actions">${approveBtn}${blockBtn}${botBtn}${detailBtn}${configBtn}${deleteBtn}</div></td>
+    </tr>`);
+
+    mobileHtmlList.push(`
+      <div class="client-card">
+        <div class="client-card-top">
+          <div>
+            <div style="font-weight:700;font-size:.96rem">${escHtml(u.name)}</div>
+            <div class="mono">${escHtml(u.user_id)} · ${escHtml(u.phone)}</div>
+          </div>
+          <div style="text-align:right">
+            <span class="badge badge-${u.status}">${u.status.toUpperCase()}</span>
+            <div style="font-size:.74rem;margin-top:4px">${botStatusStr}</div>
+          </div>
+        </div>
+        <div class="client-kv-grid">
+          <div class="client-kv"><div class="k">Strategy / Mode</div><div class="v">${escHtml(stratName)} · ${tMode}</div></div>
+          <div class="client-kv"><div class="k">Overall P&amp;L</div><div class="v ${overallPnlCls}">${fmtInr(overallPnlVal)} (${u.closed_trades_count ?? 0})</div></div>
+          <div class="client-kv"><div class="k">Broker</div><div class="v">${u.broker_configured ? 'Configured' : 'Not Set'}</div></div>
+          <div class="client-kv"><div class="k">Open Pos</div><div class="v">${openList.length}</div></div>
+        </div>
+        ${openList.length ? `<div style="margin-bottom:10px;padding:8px 10px;border-radius:10px;background:var(--bg);border:1px solid var(--border)">${openPosHtml}</div>` : ''}
+        <div class="client-actions-grid">${approveBtn}${blockBtn}${botBtn}${detailBtn}${configBtn}${deleteBtn}</div>
+      </div>`);
+  });
+
+  if (tbody) tbody.innerHTML = tableHtmlList.join('');
+  if (mobileCards) mobileCards.innerHTML = mobileHtmlList.join('');
+  if (preserveScroll && prevScrollY > 0) {
+    window.scrollTo(0, prevScrollY);
+  }
 }
 
 async function postAdmin(endpoint, body) {

@@ -46,13 +46,14 @@
     html, body {
       width: 100%;
       max-width: 100%;
-      overflow-x: hidden;
+      overflow-x: clip;
       background: var(--bg);
       color: var(--text);
       font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
       font-variant-numeric: tabular-nums;
       -webkit-tap-highlight-color: transparent;
-      overscroll-behavior-y: contain;
+      -webkit-overflow-scrolling: touch;
+      touch-action: pan-y;
     }
 
     body {
@@ -712,11 +713,28 @@
     .activity-feed {
       display: flex;
       flex-direction: column;
-      gap: 8px;
-      max-height: 310px;
+      gap: 6px;
+      height: 280px;
       overflow-y: auto;
-      padding-right: 2px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      -webkit-overflow-scrolling: touch;
     }
+
+    .log-line {
+      font-size: .74rem;
+      line-height: 1.45;
+      color: #cbd5e1;
+      padding: 3px 0 3px 8px;
+      border-left: 2px solid var(--blue);
+      word-break: break-word;
+    }
+    .log-line.ok { border-left-color: var(--emerald); color: #a7f3d0; }
+    .log-line.warn { border-left-color: var(--amber); color: #fde68a; }
+    .log-line.err { border-left-color: var(--red); color: #fecdd3; }
 
     .activity-item {
       background: var(--bg);
@@ -1325,17 +1343,17 @@
               <div class="msg" id="bot-msg"></div>
             </div>
 
-            <!-- Live Activity Panel -->
+            <!-- Live Logs Panel -->
             <div class="card">
               <div class="activity-toolbar">
-                <span class="card-title">Live Activity</span>
-                <div style="display:flex;gap:6px">
-                  <button type="button" class="btn btn-ghost btn-sm" id="btn-pause-logs" onclick="toggleLogsPause()">⏸ Pause</button>
-                  <button type="button" class="btn btn-ghost btn-sm" onclick="clearLogsView()">Clear</button>
+                <div style="display:flex;align-items:center;gap:8px">
+                  <span class="card-title">Live Logs</span>
+                  <span class="badge badge-approved" style="font-size:.64rem">● LIVE</span>
                 </div>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-pause-logs" onclick="toggleLogsPause()">⏸ Pause</button>
               </div>
               <div id="logs-box" class="activity-feed">
-                <div class="trades-empty">Waiting for live activity…</div>
+                <div class="trades-empty">Waiting for live logs…</div>
               </div>
             </div>
           </div>
@@ -1465,7 +1483,6 @@
     let brokerConnected = localStorage.getItem('broker_connected') === 'true';
     let currentClientTab = 'home';
     let logsPaused = false;
-    let clearedLogSig = '';
 
     const TAB_TITLES = {
       home: 'Home',
@@ -2281,17 +2298,11 @@
     }
     setInterval(() => fetchTrades(false), 30000);
 
-    // ── Live Activity Feed ──────────────────────────────────────
+    // ── Live Logs Feed ──────────────────────────────────────────
     function toggleLogsPause() {
       logsPaused = !logsPaused;
       const btn = document.getElementById('btn-pause-logs');
       if (btn) btn.textContent = logsPaused ? '▶ Resume' : '⏸ Pause';
-    }
-
-    function clearLogsView() {
-      clearedLogSig = lastLogSig;
-      const box = document.getElementById('logs-box');
-      if (box) box.innerHTML = '<div class="trades-empty">Activity view cleared</div>';
     }
 
     let lastLogSig = '';
@@ -2308,15 +2319,22 @@
           const errSig = 'ERR|' + data.error;
           if (errSig !== lastLogSig) {
             lastLogSig = errSig;
-            box.innerHTML += `<div class="activity-item err"><div class="activity-meta"><span class="activity-tag">ERROR</span><span>Now</span></div><div>${escapeHtml(data.error)}</div></div>`;
+            box.innerHTML += `<div class="log-line err">[ERROR] ${escapeHtml(data.error)}</div>`;
             if (!logsPaused) box.scrollTop = box.scrollHeight;
           }
           return;
         }
-        if (!data.logs) return;
+        if (!Array.isArray(data.logs)) return;
         const len = data.logs.length;
+        if (len === 0) {
+          if (lastLogSig !== 'EMPTY') {
+            lastLogSig = 'EMPTY';
+            box.innerHTML = '<div class="trades-empty">Waiting for live logs…</div>';
+          }
+          return;
+        }
         const logSig = len + '|' + (data.logs[0] || '') + '|' + (data.logs[len - 1] || '');
-        if (logSig !== lastLogSig && logSig !== clearedLogSig) {
+        if (logSig !== lastLogSig) {
           lastLogSig = logSig;
           box.innerHTML = data.logs.map(l => {
             const low = l.toLowerCase();
@@ -2324,8 +2342,7 @@
             const isWarn = !isErr && (low.includes('warn') || low.includes('stale') || l.includes('⚠️'));
             const isOk = !isErr && !isWarn && (low.includes('executed') || low.includes('entered') || l.includes('✅') || l.includes('🎯'));
             const cls = isErr ? 'err' : (isWarn ? 'warn' : (isOk ? 'ok' : 'info'));
-            const tag = isErr ? 'ERROR' : (isWarn ? 'WARN' : (isOk ? 'SUCCESS' : 'INFO'));
-            return `<div class="activity-item ${cls}"><div class="activity-meta"><span class="activity-tag">${tag}</span><span>LIVE</span></div><div>${escapeHtml(l)}</div></div>`;
+            return `<div class="log-line ${cls}">${escapeHtml(l)}</div>`;
           }).join('');
           if (!logsPaused) box.scrollTop = box.scrollHeight;
         }
@@ -2333,7 +2350,7 @@
         const netSig = 'NET_ERR';
         if (netSig !== lastLogSig && box) {
           lastLogSig = netSig;
-          box.innerHTML += `<div class="activity-item warn"><div class="activity-meta"><span class="activity-tag">WARN</span><span>Offline</span></div><div>Unable to reach server for live logs. Retrying...</div></div>`;
+          box.innerHTML += `<div class="log-line warn">[WARN] Unable to reach server for live logs. Retrying...</div>`;
           if (!logsPaused) box.scrollTop = box.scrollHeight;
         }
       }
