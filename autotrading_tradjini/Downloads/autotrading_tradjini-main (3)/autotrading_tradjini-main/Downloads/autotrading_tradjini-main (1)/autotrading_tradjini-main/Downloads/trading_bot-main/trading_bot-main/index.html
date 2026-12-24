@@ -1137,7 +1137,6 @@
           </div>
         </div>
         <div class="topbar-right">
-          <button type="button" id="pwa-install-btn" class="pwa-install-btn">📲 Install</button>
           <span class="badge badge-disconnected" id="bot-running-badge">⚫ Idle</span>
           <span class="pill" id="md-health-pill">Feed: …</span>
         </div>
@@ -2348,7 +2347,7 @@
       });
     }
     let _deferredInstallPrompt = null;
-    const _installBtns = [document.getElementById('pwa-install-btn'), document.getElementById('pwa-install-btn-onboard')];
+    const _installBtns = [document.getElementById('pwa-install-btn-onboard')];
     window.addEventListener('beforeinstallprompt', (e) => {
       e.preventDefault();
       _deferredInstallPrompt = e;
