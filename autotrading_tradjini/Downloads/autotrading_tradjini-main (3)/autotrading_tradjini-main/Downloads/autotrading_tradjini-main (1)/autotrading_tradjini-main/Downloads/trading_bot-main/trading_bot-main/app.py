@@ -65,6 +65,12 @@ def pwa_manifest():
     return FileResponse(file_path, media_type="application/manifest+json")
 
 
+@app.get("/admin-manifest.json")
+def admin_pwa_manifest():
+    file_path = os.path.join(os.path.dirname(__file__), "admin-manifest.json")
+    return FileResponse(file_path, media_type="application/manifest+json")
+
+
 @app.get("/sw.js")
 def pwa_service_worker():
     file_path = os.path.join(os.path.dirname(__file__), "sw.js")

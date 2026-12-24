@@ -3,29 +3,31 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <title>CubePlus Admin Panel</title>
-  <link rel="manifest" href="/manifest.json">
-  <meta name="theme-color" content="#0d0f14">
+  <title>CubePlus Admin</title>
+  <link rel="manifest" href="/admin-manifest.json">
+  <meta name="theme-color" content="#0d1117">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="CubePlus Admin">
   <link rel="icon" type="image/png" href="/static/icons/favicon-64.png">
   <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
   <style>
     *{box-sizing:border-box;margin:0;padding:0}
-    body{font-family:'Inter',sans-serif;background:#080b12;color:#e2e8f0;min-height:100vh}
+    body{font-family:'Inter',sans-serif;background:#080b12;color:#e2e8f0;min-height:100vh;-webkit-tap-highlight-color:transparent;overscroll-behavior-y:contain;font-variant-numeric:tabular-nums;padding-bottom:env(safe-area-inset-bottom)}
 
     /* ── Nav ── */
-    .topbar{background:#0d1117;border-bottom:1px solid #1e293b;padding:14px 28px;display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:100}
-    .topbar-brand{font-size:1.1rem;font-weight:700;background:linear-gradient(135deg,#f43f5e,#f97316);-webkit-background-clip:text;-webkit-text-fill-color:transparent}
-    .topbar-right{display:flex;align-items:center;gap:12px}
-    #admin-badge{font-size:.8rem;color:#64748b}
-    #logout-btn{display:none;padding:6px 14px;background:#1e293b;border:1px solid #334155;border-radius:6px;color:#e2e8f0;cursor:pointer;font-size:.85rem;transition:.2s}
+    .topbar{background:rgba(13,17,23,0.92);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-bottom:1px solid #1e293b;padding:max(10px,env(safe-area-inset-top)) 14px 10px;display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:100;gap:10px}
+    .topbar-brand{font-size:1.02rem;font-weight:700;background:linear-gradient(135deg,#f43f5e,#f97316);-webkit-background-clip:text;-webkit-text-fill-color:transparent;white-space:nowrap}
+    .topbar-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+    .pwa-install-btn{display:none;align-items:center;gap:5px;padding:5px 10px;border-radius:999px;border:1px solid rgba(59,130,246,.45);background:rgba(59,130,246,.16);color:#93c5fd;font-size:.74rem;font-weight:600;cursor:pointer;white-space:nowrap}
+    #admin-badge{font-size:.78rem;color:#64748b}
+    #logout-btn{display:none;padding:6px 12px;background:#1e293b;border:1px solid #334155;border-radius:8px;color:#e2e8f0;cursor:pointer;font-size:.82rem;transition:.2s}
     #logout-btn:hover{background:#334155}
 
     /* ── Layout ── */
-    .container{max-width:1100px;margin:0 auto;padding:28px 20px}
+    .container{max-width:1100px;margin:0 auto;padding:18px 12px}
 
     /* ── Login card ── */
     #login-section{max-width:380px;margin:80px auto 0}
@@ -118,6 +120,19 @@
     .modal-backdrop.open{display:flex}
     .modal-card{background:#111827;border:1px solid #334155;border-radius:14px;padding:22px;width:100%;max-width:460px;box-shadow:0 20px 50px rgba(0,0,0,.6)}
     .modal-card h3{font-size:1rem;font-weight:700;color:#e2e8f0;margin-bottom:14px;display:flex;justify-content:space-between;align-items:center}
+    .table-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border-radius:12px;border:1px solid #1e293b;background:#0d1117}
+    @media (max-width:768px){
+      .container{padding:12px 10px}
+      .card{padding:18px 14px;border-radius:16px}
+      input,select{font-size:16px !important;min-height:42px}
+      .btn{min-height:36px;padding:7px 12px;font-size:.8rem}
+      .pnl-kpi-grid{grid-template-columns:1fr 1fr}
+      .section-header{gap:10px;margin-bottom:14px}
+      table{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch;white-space:nowrap}
+      .detail-header{flex-wrap:wrap;gap:8px;padding:12px 14px}
+      .tabs{overflow-x:auto;-webkit-overflow-scrolling:touch}
+      .tab-btn{padding:11px 14px;white-space:nowrap;font-size:.82rem}
+    }
     .cfg-field{margin-bottom:11px}
     .cfg-field label{display:block;font-size:.75rem;color:#94a3b8;margin-bottom:4px;font-weight:600}
     .cfg-field input{width:100%;padding:9px 11px;background:#0d1117;border:1px solid #334155;border-radius:8px;color:#e2e8f0;font-size:.86rem;font-family:monospace}
@@ -129,6 +144,7 @@
 <div class="topbar">
   <span class="topbar-brand" style="display:inline-flex;align-items:center;gap:10px"><img src="/static/icons/icon-192.png" alt="Logo" style="width:28px;height:28px;border-radius:8px;object-fit:cover"> CubePlus Admin</span>
   <div class="topbar-right">
+    <button type="button" id="admin-pwa-install-btn" class="pwa-install-btn">📲 Install App</button>
     <span id="admin-badge"></span>
     <button id="logout-btn" onclick="adminLogout()">Logout</button>
   </div>
@@ -928,6 +944,25 @@ if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js').catch(() => {});
   });
 }
+let _admDeferredPrompt = null;
+const _admInstallBtn = document.getElementById('admin-pwa-install-btn');
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  _admDeferredPrompt = e;
+  if (_admInstallBtn) _admInstallBtn.style.display = 'inline-flex';
+});
+if (_admInstallBtn) {
+  _admInstallBtn.addEventListener('click', async () => {
+    if (!_admDeferredPrompt) return;
+    _admDeferredPrompt.prompt();
+    await _admDeferredPrompt.userChoice;
+    _admDeferredPrompt = null;
+    _admInstallBtn.style.display = 'none';
+  });
+}
+window.addEventListener('appinstalled', () => {
+  if (_admInstallBtn) _admInstallBtn.style.display = 'none';
+});
 </script>
 </body>
 </html>
