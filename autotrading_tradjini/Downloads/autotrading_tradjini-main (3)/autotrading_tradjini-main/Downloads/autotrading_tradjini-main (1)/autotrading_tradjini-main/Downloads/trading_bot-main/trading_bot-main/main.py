@@ -2439,6 +2439,8 @@ def _run_bot_logic(user_config: dict) -> None:
                         pattern_high=pat_high,
                         pattern_low=pat_low,
                         risk_reward_ratio=risk_reward_ratio,
+                        sl_high=signal.get("sl_high"),
+                        sl_low=signal.get("sl_low"),
                     )
                     if s3_err:
                         add_log(user_id, f"⚠️ Strategy Three ({pat_name}) rejected: {s3_err}")
@@ -2455,7 +2457,13 @@ def _run_bot_logic(user_config: dict) -> None:
                         user_id, signal, user_index, trading_mode, min_premium=180.0, max_premium=250.0
                     )
                     logging.info(f"[OPTION_SELECTED] User={user_id} Mode={trading_mode} Token={opt_tok} Symbol={opt_sym} LTP={option_ltp} Expiry={expiry}")
-                    s3_setup = {"high": pat_high, "low": pat_low, "candle_size": abs(pat_high - pat_low)}
+                    s3_setup = {
+                        "high": pat_high,
+                        "low": pat_low,
+                        "sl_high": signal.get("sl_high", pat_high),
+                        "sl_low": signal.get("sl_low", pat_low),
+                        "candle_size": abs(pat_high - pat_low),
+                    }
                     if opt_tok and option_ltp:
                         new_trade = _execute_entry_trade(
                             user_id=user_id,
@@ -2475,12 +2483,12 @@ def _run_bot_logic(user_config: dict) -> None:
                             strat_sl_price=sl_price,
                             strat_target_price=target_price,
                             setup=s3_setup,
-                            place_broker_sl=(sl_protection_mode == "OPTION_SL_PROTECTION"),
+                            place_broker_sl=False,
                             expiry=expiry,
                             lots=user_lots,
                             lot_size_used=lot_size_used,
                             risk_reward_ratio=risk_reward_ratio,
-                            sl_protection_mode=sl_protection_mode,
+                            sl_protection_mode="INDEX_ONLY",
                             fallback_candle_range=abs(pat_high - pat_low),
                         )
                         if new_trade:

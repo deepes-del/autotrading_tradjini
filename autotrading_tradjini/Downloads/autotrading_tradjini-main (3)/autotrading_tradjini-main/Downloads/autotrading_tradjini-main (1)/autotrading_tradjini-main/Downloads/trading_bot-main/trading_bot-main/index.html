@@ -3,8 +3,16 @@
 
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>CubePlus Trading Bot</title>
+  <link rel="manifest" href="/manifest.json">
+  <meta name="theme-color" content="#0d0f14">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="CubePlus Bot">
+  <link rel="icon" type="image/png" href="/static/icons/favicon-64.png">
+  <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
   <style>
     * {
@@ -19,21 +27,70 @@
       color: #e2e8f0;
       min-height: 100vh;
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       justify-content: center;
-      padding: 20px
+      padding: max(20px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom))
     }
 
     .container {
       width: 100%;
-      max-width: 760px
+      max-width: 780px;
+      margin: 0 auto
+    }
+
+    .app-header {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      margin-bottom: 20px;
+      text-align: center
+    }
+
+    .app-brand-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      flex-wrap: wrap
+    }
+
+    .app-logo {
+      width: 48px;
+      height: 48px;
+      border-radius: 14px;
+      object-fit: cover;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      box-shadow: 0 6px 18px rgba(14, 165, 233, 0.25);
+      flex-shrink: 0
+    }
+
+    .pwa-install-btn {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      border: 1px solid rgba(59, 130, 246, 0.45);
+      background: rgba(59, 130, 246, 0.14);
+      color: #93c5fd;
+      font-size: .78rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: .2s
+    }
+
+    .pwa-install-btn:hover {
+      background: rgba(59, 130, 246, 0.26);
+      color: #fff
     }
 
     h1 {
       text-align: center;
-      font-size: 1.6rem;
+      font-size: 1.55rem;
       font-weight: 700;
-      margin-bottom: 4px;
+      margin-bottom: 2px;
       background: linear-gradient(135deg, #6ee7b7, #3b82f6);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent
@@ -42,8 +99,8 @@
     .subtitle {
       text-align: center;
       color: #64748b;
-      font-size: .85rem;
-      margin-bottom: 28px
+      font-size: .84rem;
+      margin-bottom: 0
     }
 
     .step-indicator {
@@ -568,6 +625,21 @@
     }
 
     @media (max-width: 600px) {
+      .card {
+        padding: 18px 16px;
+        border-radius: 14px;
+      }
+
+      .status-row,
+      .health-bar {
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .btn-row {
+        flex-direction: column;
+      }
+
       .mode-grid,
       .summary-grid {
         grid-template-columns: 1fr 1fr;
@@ -585,8 +657,16 @@
 
 <body>
   <div class="container">
-    <h1>⚡ CubePlus Trading Bot</h1>
-    <p class="subtitle">Tradejini · Multi-User · Real-Time</p>
+    <div class="app-header">
+      <div class="app-brand-row">
+        <img src="/static/icons/icon-192.png" alt="CubePlus Logo" class="app-logo">
+        <div style="text-align:left">
+          <h1 style="text-align:left">CubePlus Trading Bot</h1>
+          <p class="subtitle" style="text-align:left">Tradejini · Multi-User · Real-Time</p>
+        </div>
+      </div>
+      <button type="button" id="pwa-install-btn" class="pwa-install-btn">📲 Install App</button>
+    </div>
 
 
 
@@ -1767,6 +1847,32 @@
       }
     }
     setInterval(fetchLogs, 2000);
+
+    // PWA Service Worker & Install Prompt
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('/sw.js').catch(() => {});
+      });
+    }
+    let _deferredInstallPrompt = null;
+    const _installBtn = document.getElementById('pwa-install-btn');
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      _deferredInstallPrompt = e;
+      if (_installBtn) _installBtn.style.display = 'inline-flex';
+    });
+    if (_installBtn) {
+      _installBtn.addEventListener('click', async () => {
+        if (!_deferredInstallPrompt) return;
+        _deferredInstallPrompt.prompt();
+        await _deferredInstallPrompt.userChoice;
+        _deferredInstallPrompt = null;
+        _installBtn.style.display = 'none';
+      });
+    }
+    window.addEventListener('appinstalled', () => {
+      if (_installBtn) _installBtn.style.display = 'none';
+    });
   </script>
 </body>
 

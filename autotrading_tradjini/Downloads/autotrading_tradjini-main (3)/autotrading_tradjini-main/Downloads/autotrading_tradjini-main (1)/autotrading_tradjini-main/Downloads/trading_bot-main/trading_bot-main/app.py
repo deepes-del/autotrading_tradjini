@@ -59,6 +59,27 @@ def admin_page():
     return FileResponse(file_path)
 
 
+@app.get("/manifest.json")
+def pwa_manifest():
+    file_path = os.path.join(os.path.dirname(__file__), "manifest.json")
+    return FileResponse(file_path, media_type="application/manifest+json")
+
+
+@app.get("/sw.js")
+def pwa_service_worker():
+    file_path = os.path.join(os.path.dirname(__file__), "sw.js")
+    return FileResponse(file_path, media_type="application/javascript")
+
+
+@app.get("/static/icons/{icon_name}")
+def pwa_icon(icon_name: str):
+    safe_name = os.path.basename(icon_name)
+    file_path = os.path.join(os.path.dirname(__file__), "static", "icons", safe_name)
+    if not os.path.isfile(file_path):
+        raise HTTPException(status_code=404, detail="Icon not found")
+    return FileResponse(file_path, media_type="image/png")
+
+
 # ──────────────────────────────────────────────────────────────
 # Platform auth  (Supabase)
 # ──────────────────────────────────────────────────────────────

@@ -176,10 +176,13 @@ def calculate_strategy_three_sl_and_target(
     pattern_high: float,
     pattern_low: float,
     risk_reward_ratio: str = "1:2",
-    max_sl_points: float = STRATEGY_THREE_MAX_SL_POINTS,
+    max_sl_points: float | None = None,
+    sl_high: float | None = None,
+    sl_low: float | None = None,
 ) -> tuple[float | None, float | None, float | None, float | None, str | None]:
     """
-    Compute Strategy 3 SL (with 1-point buffer ONLY) and RR target.
+    Compute Strategy 3 SL (previous two candles' low/high + 1-point buffer, no 20pt cap)
+    and RR target.
     Returns (index_sl, index_target, risk_points, target_distance, error_reason).
     """
     sig_up = str(signal_direction or "").upper()
@@ -188,22 +191,24 @@ def calculate_strategy_three_sl_and_target(
 
     entry = float(entry_index_price)
     if sig_up == "CE":
-        final_sl = round(float(pattern_low) - STRATEGY_THREE_SL_BUFFER, 2)
+        ref_low = float(sl_low) if sl_low is not None else float(pattern_low)
+        final_sl = round(ref_low - STRATEGY_THREE_SL_BUFFER, 2)
         risk = round(entry - final_sl, 2)
         if risk <= 0:
             return None, None, None, None, f"Invalid CALL risk ({risk:.2f} <= 0)"
-        if risk > max_sl_points:
-            return None, None, risk, None, f"CALL SL risk {risk:.2f} exceeds max {max_sl_points:.2f} points"
+        if max_sl_points is not None and risk > float(max_sl_points):
+            return None, None, risk, None, f"CALL SL risk {risk:.2f} exceeds max {float(max_sl_points):.2f} points"
         target_dist = round(risk * rr_mult, 2)
         final_target = round(entry + target_dist, 2)
         return final_sl, final_target, risk, target_dist, None
 
-    final_sl = round(float(pattern_high) + STRATEGY_THREE_SL_BUFFER, 2)
+    ref_high = float(sl_high) if sl_high is not None else float(pattern_high)
+    final_sl = round(ref_high + STRATEGY_THREE_SL_BUFFER, 2)
     risk = round(final_sl - entry, 2)
     if risk <= 0:
         return None, None, None, None, f"Invalid PUT risk ({risk:.2f} <= 0)"
-    if risk > max_sl_points:
-        return None, None, risk, None, f"PUT SL risk {risk:.2f} exceeds max {max_sl_points:.2f} points"
+    if max_sl_points is not None and risk > float(max_sl_points):
+        return None, None, risk, None, f"PUT SL risk {risk:.2f} exceeds max {float(max_sl_points):.2f} points"
     target_dist = round(risk * rr_mult, 2)
     final_target = round(entry - target_dist, 2)
     return final_sl, final_target, risk, target_dist, None
@@ -378,7 +383,9 @@ def process_completed_candles(
 
     sig_dir = "CE" if state["direction"] == 1 else "PE"
     trigger_level = curr_c["high"] if sig_dir == "CE" else curr_c["low"]
-    sl_level = round(curr_c["low"] - STRATEGY_THREE_SL_BUFFER, 2) if sig_dir == "CE" else round(curr_c["high"] + STRATEGY_THREE_SL_BUFFER, 2)
+    two_candle_high = max(curr_c["high"], prev_c["high"])
+    two_candle_low = min(curr_c["low"], prev_c["low"])
+    sl_level = round(two_candle_low - STRATEGY_THREE_SL_BUFFER, 2) if sig_dir == "CE" else round(two_candle_high + STRATEGY_THREE_SL_BUFFER, 2)
 
     state["last_pattern_ts"] = latest_ts
     state["active_setup"] = {
@@ -391,6 +398,8 @@ def process_completed_candles(
         "pattern_high": curr_c["high"],
         "pattern_low": curr_c["low"],
         "pattern_close": curr_c["close"],
+        "sl_high": two_candle_high,
+        "sl_low": two_candle_low,
         "trigger_level": trigger_level,
         "sl_level": sl_level,
         "next_candle_ts": latest_ts + datetime.timedelta(minutes=5),
@@ -460,10 +469,14 @@ def check_next_candle_breakout(
         "pattern_ts": pat_ts,
         "pattern_high": setup["pattern_high"],
         "pattern_low": setup["pattern_low"],
+        "sl_high": setup.get("sl_high", setup["pattern_high"]),
+        "sl_low": setup.get("sl_low", setup["pattern_low"]),
         "sl_level": setup["sl_level"],
         "setup": {
             "high": setup["pattern_high"],
             "low": setup["pattern_low"],
+            "sl_high": setup.get("sl_high", setup["pattern_high"]),
+            "sl_low": setup.get("sl_low", setup["pattern_low"]),
             "time": pat_ts,
             "pattern_name": setup["pattern_name"],
         },
