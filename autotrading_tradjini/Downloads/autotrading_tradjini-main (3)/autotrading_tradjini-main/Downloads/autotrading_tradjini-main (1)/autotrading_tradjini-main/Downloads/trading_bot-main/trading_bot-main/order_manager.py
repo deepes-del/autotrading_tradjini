@@ -542,6 +542,12 @@ def build_instrument_map(force: bool = False) -> bool:
     logging.info(f"[INSTRUMENT CACHE] Total loaded {count} contracts across symbols")
     logging.info(f"[INSTRUMENT CACHE] NIFTY spot: {nifty_spot:.2f} | BANKNIFTY spot: {banknifty_spot:.2f}")
 
+    # 7b. Also resolve NIFTY / BANKNIFTY index symIds from Tradejini INDICES Symbol Store
+    try:
+        resolve_index_instruments(user_id=user_id, force=True)
+    except Exception as idx_exc:
+        logging.warning(f"[INSTRUMENT MAP] Index symId resolution skipped: {idx_exc}")
+
     # 8. Also store in Supabase for admin dashboard (non-critical)
     try:
         from supabase_client import supabase, supabase_retry
@@ -1471,6 +1477,160 @@ def _is_option_group(group: dict) -> bool:
     id_format = str(group.get("idFormat", ""))
     marker = f"{name} {id_format}".lower()
     return any(token in marker for token in ("strike", "option", "opt", "deriv", "nfo", "fo"))
+
+
+def _is_indices_group(group: dict) -> bool:
+    name = str(group.get("name", "")).strip().lower()
+    id_format = str(group.get("idFormat", "")).strip().lower()
+    if _is_option_group(group):
+        return False
+    return "indices" in name or "index" in name or "indices" in id_format
+
+
+_INDEX_EXCLUDED_TOKENS = (
+    "NXT", "NEXT", "FIN", "MID", "SML", "SMALL", "IT", "100", "200", "500",
+    "PSE", "FMCG", "PHARMA", "AUTO", "METAL", "REALTY", "ENERGY", "INFRA",
+    "MEDIA", "PVT", "PSU", "CPSE", "MNC", "SERV", "COMMOD", "CONSUM",
+    "GROWTH", "VALUE", "VIX", "ALPHA", "BETA", "DIV", "SHARIAH", "MICRO",
+    "LARGEMID", "ENERGY", "OIL", "GAS", "HEALTH", "MOBILITY", "DEFENCE",
+)
+_DISALLOWED_INDEX_IDS = {"99926000", "99926009"}
+_index_resolve_lock = threading.Lock()
+_INDEX_RESOLVE_STATE = {
+    "last_attempt_ts": 0.0,
+    "last_success_ts": 0.0,
+    "consecutive_failures": 0,
+    "backoff_until": 0.0,
+    "last_error": None,
+}
+
+
+def _match_index_instrument(row: dict) -> str | None:
+    """
+    Strictly match Tradejini INDICES scrip-master rows to 'NIFTY' (Nifty 50)
+    or 'BANKNIFTY' (Nifty Bank). Rejects NIFTYNXT50, FINNIFTY, MIDCPNIFTY, etc.
+    """
+    if not isinstance(row, dict):
+        return None
+    sym_id = clean_val(row.get("symId"))
+    if not sym_id or sym_id in _DISALLOWED_INDEX_IDS:
+        return None
+
+    exch = clean_val(row.get("exchange")).upper()
+    if exch and exch not in ("NSE", "INDICES", "NSE_INDICES", "IDX"):
+        return None
+
+    labels = [
+        re.sub(r"\s+", " ", clean_val(row.get(k)).upper()).strip()
+        for k in ("symbol", "tradSymbol", "dispSymbol", "dispName")
+        if clean_val(row.get(k))
+    ]
+    if not labels:
+        return None
+
+    joined = " ".join(labels)
+    for bad in _INDEX_EXCLUDED_TOKENS:
+        if re.search(rf"(?<![A-Z0-9]){re.escape(bad)}(?![A-Z0-9])", joined) or bad in joined.replace(" ", ""):
+            return None
+
+    for lbl in labels:
+        if lbl in ("NIFTY 50", "NIFTY50", "NIFTY"):
+            return "NIFTY"
+        if lbl in ("NIFTY BANK", "NIFTYBANK", "BANKNIFTY", "BANK NIFTY"):
+            return "BANKNIFTY"
+    return None
+
+
+def resolve_index_instruments(user_id: str | None = None, force: bool = False) -> dict[str, dict]:
+    """
+    Resolve NIFTY (Nifty 50) and BANKNIFTY (Nifty Bank) Tradejini `symId`s once
+    from the authenticated Symbol Store INDICES group and update data_fetcher.INDEX_MAP.
+    """
+    import data_fetcher
+
+    now = time.time()
+    with _index_resolve_lock:
+        if not force and float(_INDEX_RESOLVE_STATE.get("backoff_until") or 0.0) > now:
+            return {}
+        _INDEX_RESOLVE_STATE["last_attempt_ts"] = now
+
+    uid = user_id or _get_any_active_user_id()
+    if not uid:
+        with _index_resolve_lock:
+            _INDEX_RESOLVE_STATE["consecutive_failures"] += 1
+            fails = _INDEX_RESOLVE_STATE["consecutive_failures"]
+            _INDEX_RESOLVE_STATE["last_error"] = "No active approved broker session for INDICES Symbol Store"
+            _INDEX_RESOLVE_STATE["backoff_until"] = now + min(60.0, 5.0 * (2 ** min(3, fails - 1)))
+        logging.warning("[INDEX_RESOLVE] Skipped INDICES Symbol Store lookup — no active approved broker session")
+        return {}
+
+    try:
+        groups = _fetch_symbol_groups(uid)
+        indices_groups = [g for g in groups if _is_indices_group(g)]
+        # Prioritize exact 'INDICES' group name first
+        indices_groups.sort(key=lambda g: (0 if str(g.get("name", "")).strip().upper() == "INDICES" else 1, str(g.get("name", ""))))
+
+        candidates_by_idx: dict[str, dict[str, dict]] = {"NIFTY": {}, "BANKNIFTY": {}}
+        for grp in indices_groups:
+            gname = grp.get("name")
+            if not gname:
+                continue
+            scrips = _fetch_group_scrips(gname, uid)
+            for row in scrips:
+                matched_idx = _match_index_instrument(row)
+                if not matched_idx:
+                    continue
+                sid = clean_val(row.get("symId"))
+                if not sid or sid in _DISALLOWED_INDEX_IDS:
+                    continue
+                candidates_by_idx[matched_idx][sid] = {
+                    "sym_id": sid,
+                    "exchange": clean_val(row.get("exchange")).upper() or "NSE",
+                    "segment": str(gname),
+                    "trad_symbol": clean_val(row.get("dispName")) or clean_val(row.get("tradSymbol")) or clean_val(row.get("symbol")) or matched_idx,
+                }
+
+        resolved: dict[str, dict] = {}
+        for idx_name in ("NIFTY", "BANKNIFTY"):
+            matches = candidates_by_idx[idx_name]
+            if len(matches) == 1:
+                sid, info = next(iter(matches.items()))
+                resolved[idx_name] = info
+                logging.info(
+                    f"[INDEX_RESOLVED] index={idx_name} symId={sid} exchange={info['exchange']} "
+                    f"segment={info['segment']} trad_symbol={info['trad_symbol']!r}"
+                )
+            elif len(matches) > 1:
+                logging.error(
+                    f"[INDEX_RESOLVE_AMBIGUOUS] index={idx_name} matched multiple symIds={list(matches.keys())} — rejecting ambiguous mapping"
+                )
+            else:
+                logging.warning(f"[INDEX_RESOLVE_MISSING] index={idx_name} not found in INDICES Symbol Store")
+
+        if resolved:
+            data_fetcher.update_index_mapping(resolved)
+
+        with _index_resolve_lock:
+            if len(resolved) >= 1:
+                _INDEX_RESOLVE_STATE["consecutive_failures"] = 0
+                _INDEX_RESOLVE_STATE["last_success_ts"] = time.time()
+                _INDEX_RESOLVE_STATE["last_error"] = None
+                _INDEX_RESOLVE_STATE["backoff_until"] = 0.0
+            else:
+                _INDEX_RESOLVE_STATE["consecutive_failures"] += 1
+                fails = _INDEX_RESOLVE_STATE["consecutive_failures"]
+                _INDEX_RESOLVE_STATE["last_error"] = "INDICES Symbol Store returned no valid NIFTY/BANKNIFTY symIds"
+                _INDEX_RESOLVE_STATE["backoff_until"] = time.time() + min(60.0, 5.0 * (2 ** min(3, fails - 1)))
+
+        return resolved
+    except Exception as exc:
+        with _index_resolve_lock:
+            _INDEX_RESOLVE_STATE["consecutive_failures"] += 1
+            fails = _INDEX_RESOLVE_STATE["consecutive_failures"]
+            _INDEX_RESOLVE_STATE["last_error"] = str(exc)
+            _INDEX_RESOLVE_STATE["backoff_until"] = time.time() + min(60.0, 5.0 * (2 ** min(3, fails - 1)))
+        logging.warning(f"[INDEX_RESOLVE_ERROR] INDICES Symbol Store resolution failed: {exc}")
+        return {}
 
 
 def _fetch_group_scrips(group_name: str, user_id: str) -> list[dict]:

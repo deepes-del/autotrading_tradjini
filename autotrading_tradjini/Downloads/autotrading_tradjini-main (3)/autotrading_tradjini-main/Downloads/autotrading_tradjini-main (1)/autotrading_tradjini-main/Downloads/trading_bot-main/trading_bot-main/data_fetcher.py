@@ -72,15 +72,69 @@ INTERVAL_MAP = {
     "ONE_DAY":     "1D",
 }
 
+DISALLOWED_LEGACY_INDEX_TOKENS = {"99926000", "99926009"}
+
 INDEX_MAP = {
-    "NIFTY":     {"yf": "^NSEI",    "token": "99926000"},
-    "BANKNIFTY": {"yf": "^NSEBANK", "token": "99926009"},
+    "NIFTY":     {"yf": "^NSEI",    "sym_id": None, "exchange": "NSE", "segment": "INDICES", "trad_symbol": "Nifty 50"},
+    "BANKNIFTY": {"yf": "^NSEBANK", "sym_id": None, "exchange": "NSE", "segment": "INDICES", "trad_symbol": "Nifty Bank"},
 }
 
 INDEX_YF_MAP = {
-    "99926000": "^NSEI",
-    "99926009": "^NSEBANK"
+    "^NSEI": "^NSEI",
+    "^NSEBANK": "^NSEBANK",
 }
+
+
+def get_resolved_index_sym_id(index_name: str) -> str | None:
+    """Return the dynamically resolved Tradejini `symId` for NIFTY/BANKNIFTY, never legacy Angel One tokens."""
+    idx = (index_name or "").upper().strip()
+    with market_cache_lock:
+        entry = INDEX_MAP.get(idx) or {}
+        sid = entry.get("sym_id") or entry.get("token")
+    if not sid or str(sid).strip() in DISALLOWED_LEGACY_INDEX_TOKENS:
+        return None
+    return str(sid).strip()
+
+
+def update_index_mapping(resolved: dict[str, dict]) -> None:
+    """Update Tradejini index `sym_id` and metadata while preserving Yahoo Finance tickers."""
+    if not isinstance(resolved, dict):
+        return
+    with market_cache_lock:
+        for idx_name, info in resolved.items():
+            idx = str(idx_name or "").upper().strip()
+            if idx not in INDEX_MAP or not isinstance(info, dict):
+                continue
+            sid = str(info.get("sym_id") or "").strip()
+            if not sid or sid in DISALLOWED_LEGACY_INDEX_TOKENS:
+                continue
+            yf_ticker = INDEX_MAP[idx]["yf"]
+            INDEX_MAP[idx]["sym_id"] = sid
+            if info.get("exchange"):
+                INDEX_MAP[idx]["exchange"] = str(info["exchange"]).upper().strip()
+            if info.get("segment"):
+                INDEX_MAP[idx]["segment"] = str(info["segment"]).strip()
+            if info.get("trad_symbol"):
+                INDEX_MAP[idx]["trad_symbol"] = str(info["trad_symbol"]).strip()
+            INDEX_YF_MAP[sid] = yf_ticker
+
+
+def invalidate_index_mapping(index_name: str, reason: str = "") -> None:
+    """Clear an invalid Tradejini `sym_id` for `index_name` and mark the feed UNAVAILABLE."""
+    idx = (index_name or "").upper().strip()
+    with market_cache_lock:
+        if idx in INDEX_MAP:
+            old_sid = INDEX_MAP[idx].get("sym_id")
+            if old_sid and old_sid in INDEX_YF_MAP:
+                INDEX_YF_MAP.pop(old_sid, None)
+            INDEX_MAP[idx]["sym_id"] = None
+        MARKET_LTP_CACHE[idx] = None
+        MARKET_BAR_CACHE[idx] = None
+        if idx in MARKET_DATA_HEALTH:
+            MARKET_DATA_HEALTH[idx]["freshness_status"] = "UNAVAILABLE"
+            MARKET_DATA_HEALTH[idx]["last_ltp_ts"] = 0.0
+            if reason:
+                MARKET_DATA_HEALTH[idx]["last_error"] = reason
 
 # Simple cache dictionary to avoid redundant yfinance calls within the same cycle
 _yf_cache = {}
@@ -290,6 +344,12 @@ def start_market_data_engine():
     with _engine_lock:
         if not _engine_started:
             import session_manager
+            import order_manager
+            # Resolve Tradejini INDICES symIds before starting the 2s Index LTP loop (non-fatal if unavailable)
+            try:
+                order_manager.resolve_index_instruments(force=False)
+            except Exception as idx_err:
+                logging.warning(f"[MARKET ENGINE] Initial index symId resolution failed (will retry): {idx_err}")
             # Start Market data loop (5m candles + EMA)
             t1 = threading.Thread(target=_market_data_engine_loop, daemon=True, name="market-data-engine")
             t1.start()
@@ -443,13 +503,7 @@ def _fetch_index_ltp_broker(index_name: str) -> float | None:
     Returns float(bars[-1][4]) or None on failure/no active session.
     """
     idx = (index_name or "").upper().strip()
-    token = (INDEX_MAP.get(idx) or {}).get("token")
-    if not token:
-        expected_yf = "^NSEI" if idx == "NIFTY" else ("^NSEBANK" if idx == "BANKNIFTY" else None)
-        for tok, yf_sym in INDEX_YF_MAP.items():
-            if yf_sym == expected_yf:
-                token = tok
-                break
+    token = get_resolved_index_sym_id(idx)
     if not token:
         return None
 
@@ -460,7 +514,11 @@ def _fetch_index_ltp_broker(index_name: str) -> float | None:
     with fetch_lock:
         attempted_users: set[str] = set()
         max_sessions = 2
+        replaced_sym_id_retried = False
         for session_idx in range(max_sessions):
+            token = get_resolved_index_sym_id(idx)
+            if not token:
+                return None
             try:
                 user_id = (
                     order_manager._get_any_active_user_id(exclude_users=attempted_users)
@@ -514,23 +572,42 @@ def _fetch_index_ltp_broker(index_name: str) -> float | None:
                         if isinstance(res, dict):
                             resp_s = res.get("s")
                             resp_msg = res.get("msg") or res.get("message") or res.get("errmsg") or ""
+                            msg_low = str(resp_msg or "").lower()
+                            is_cache_key_missing = "not found in cache for key id" in msg_low
+                            is_invalid_inst = is_cache_key_missing or any(
+                                k in msg_low for k in ("invalid symbol", "invalid instrument", "invalid token", "symbol not found")
+                            )
                             d_obj = res.get("d") if isinstance(res.get("d"), dict) else {}
                             bars = d_obj.get("bars", []) if isinstance(d_obj, dict) else []
                             bars_count = len(bars) if isinstance(bars, list) else 0
 
+                            if is_invalid_inst:
+                                logging.error(
+                                    f"[INDEX_LTP_FAILED] status=200 user={user_id} index={idx} token={token} "
+                                    f"s={resp_s} msg={resp_msg!r} bars={bars_count} duration_ms={dur_ms} failure_type=invalid_instrument"
+                                )
+                                invalidate_index_mapping(idx, reason=f"invalid_instrument: {resp_msg or 'Unknown'}")
+                                with market_cache_lock:
+                                    MARKET_DATA_HEALTH[idx]["last_duration_ms"] = dur_ms
+                                if not replaced_sym_id_retried and hasattr(order_manager, "resolve_index_instruments"):
+                                    replaced_sym_id_retried = True
+                                    order_manager.resolve_index_instruments(user_id=user_id, force=False)
+                                    new_tok = get_resolved_index_sym_id(idx)
+                                    if new_tok and new_tok != token:
+                                        logging.info(f"[INDEX_LTP_SYM_ID_REPLACED] index={idx} old={token} new={new_tok}")
+                                        token = new_tok
+                                        params["id"] = new_tok
+                                        continue
+                                return None
+
                             if str(resp_s or "").lower() == "error":
-                                msg_low = str(resp_msg or "").lower()
-                                is_invalid_inst = any(k in msg_low for k in ("invalid symbol", "invalid instrument", "invalid token", "symbol not found"))
-                                fail_type = "invalid_instrument" if is_invalid_inst else "empty_data"
                                 logging.warning(
                                     f"[INDEX_LTP_FAILED] status=200 user={user_id} index={idx} token={token} "
-                                    f"s={resp_s} msg={resp_msg!r} bars={bars_count} duration_ms={dur_ms} failure_type={fail_type}"
+                                    f"s={resp_s} msg={resp_msg!r} bars={bars_count} duration_ms={dur_ms} failure_type=empty_data"
                                 )
                                 with market_cache_lock:
-                                    MARKET_DATA_HEALTH[idx]["last_error"] = f"Broker s=error ({fail_type}): {resp_msg or 'Unknown'}"
+                                    MARKET_DATA_HEALTH[idx]["last_error"] = f"Broker s=error (empty_data): {resp_msg or 'Unknown'}"
                                     MARKET_DATA_HEALTH[idx]["last_duration_ms"] = dur_ms
-                                if is_invalid_inst:
-                                    return None
                             elif bars_count > 0:
                                 last_bar = bars[-1]
                                 try:
@@ -708,6 +785,19 @@ def _poll_active_index_ltp_once() -> None:
     for index_name in sorted(active_indices):
         if index_name not in ("NIFTY", "BANKNIFTY"):
             continue
+        if not get_resolved_index_sym_id(index_name):
+            with market_cache_lock:
+                MARKET_DATA_HEALTH[index_name]["freshness_status"] = "UNAVAILABLE"
+                if not MARKET_DATA_HEALTH[index_name].get("last_error"):
+                    MARKET_DATA_HEALTH[index_name]["last_error"] = f"{index_name} Tradejini symId unresolved — waiting for Symbol Store"
+            try:
+                import order_manager
+                if hasattr(order_manager, "resolve_index_instruments"):
+                    order_manager.resolve_index_instruments(force=False)
+            except Exception as res_exc:
+                logging.warning(f"[INDEX_RESOLVE] Poll-time resolution failed for {index_name}: {res_exc}")
+            if not get_resolved_index_sym_id(index_name):
+                continue
         with market_cache_lock:
             backoff_until = float(MARKET_DATA_HEALTH[index_name].get("backoff_until") or 0.0)
         if backoff_until > now_epoch:
