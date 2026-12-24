@@ -5,314 +5,919 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>CubePlus Admin</title>
   <link rel="manifest" href="/admin-manifest.json">
-  <meta name="theme-color" content="#0d1117">
+  <meta name="theme-color" content="#070b12">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="CubePlus Admin">
   <link rel="icon" type="image/png" href="/static/icons/favicon-64.png">
   <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <style>
-    *{box-sizing:border-box;margin:0;padding:0}
-    body{font-family:'Inter',sans-serif;background:#080b12;color:#e2e8f0;min-height:100vh;-webkit-tap-highlight-color:transparent;overscroll-behavior-y:contain;font-variant-numeric:tabular-nums;padding-bottom:env(safe-area-inset-bottom)}
-
-    /* ── Nav ── */
-    .topbar{background:rgba(13,17,23,0.92);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-bottom:1px solid #1e293b;padding:max(10px,env(safe-area-inset-top)) 14px 10px;display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:100;gap:10px}
-    .topbar-brand{font-size:1.02rem;font-weight:700;background:linear-gradient(135deg,#f43f5e,#f97316);-webkit-background-clip:text;-webkit-text-fill-color:transparent;white-space:nowrap}
-    .topbar-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
-    .pwa-install-btn{display:none;align-items:center;gap:5px;padding:5px 10px;border-radius:999px;border:1px solid rgba(59,130,246,.45);background:rgba(59,130,246,.16);color:#93c5fd;font-size:.74rem;font-weight:600;cursor:pointer;white-space:nowrap}
-    #admin-badge{font-size:.78rem;color:#64748b}
-    #logout-btn{display:none;padding:6px 12px;background:#1e293b;border:1px solid #334155;border-radius:8px;color:#e2e8f0;cursor:pointer;font-size:.82rem;transition:.2s}
-    #logout-btn:hover{background:#334155}
-
-    /* ── Layout ── */
-    .container{max-width:1100px;margin:0 auto;padding:18px 12px}
-
-    /* ── Login card ── */
-    #login-section{max-width:380px;margin:80px auto 0}
-    .card{background:#0d1117;border:1px solid #1e293b;border-radius:16px;padding:28px}
-    .card h2{font-size:1rem;color:#64748b;margin-bottom:20px;font-weight:500}
-    input{width:100%;padding:11px 14px;background:#080b12;border:1px solid #1e293b;color:#e2e8f0;border-radius:8px;font-size:.9rem;margin-bottom:14px;outline:none;transition:.2s}
-    input:focus{border-color:#3b82f6}
-    .btn{padding:9px 18px;border:none;border-radius:8px;cursor:pointer;font-weight:600;font-size:.85rem;color:#fff;transition:.2s;display:inline-flex;align-items:center;gap:6px}
-    .btn:hover{opacity:.88;transform:translateY(-1px)}
-    .btn-primary{background:linear-gradient(135deg,#3b82f6,#2563eb)}
-    .btn-success{background:linear-gradient(135deg,#10b981,#059669)}
-    .btn-danger{background:linear-gradient(135deg,#ef4444,#dc2626)}
-    .btn-warn{background:linear-gradient(135deg,#f59e0b,#d97706)}
-    .btn-ghost{background:#1e293b;border:1px solid #334155}
-    .btn-full{width:100%;justify-content:center;padding:12px}
-    #login-msg{color:#f43f5e;font-size:.85rem;margin-top:8px;min-height:18px}
-
-    /* ── Users table ── */
-    #dashboard-section{display:none}
-    .section-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:22px}
-    .section-title{font-size:1.15rem;font-weight:600}
-    .badge{display:inline-block;padding:3px 10px;border-radius:20px;font-size:.75rem;font-weight:600}
-    .badge-pending{background:#2d1f00;color:#fbbf24}
-    .badge-approved{background:#002d1f;color:#10b981}
-    .badge-blocked{background:#2d0000;color:#ef4444}
-    .badge-open{background:#002d1f;color:#10b981}
-    .badge-closed{background:#1e293b;color:#94a3b8}
-
-    table{width:100%;border-collapse:collapse}
-    th,td{padding:13px 12px;text-align:left;font-size:.875rem;border-bottom:1px solid #1e293b}
-    th{color:#64748b;font-size:.75rem;text-transform:uppercase;letter-spacing:.05em;font-weight:500}
-    tr:hover td{background:rgba(255,255,255,.02)}
-    .mono{font-family:monospace;font-size:.8rem;color:#94a3b8}
-    .actions{display:flex;gap:6px;flex-wrap:wrap}
-
-    /* ── User detail drawer ── */
-    #detail-panel{display:none;margin-top:24px;border:1px solid #1e293b;border-radius:16px;overflow:hidden}
-    .detail-header{background:#0d1117;padding:16px 22px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #1e293b}
-    .detail-header h3{font-size:1rem;font-weight:600}
-    .tabs{display:flex;gap:0;border-bottom:1px solid #1e293b;background:#0d1117}
-    .tab-btn{padding:13px 22px;background:none;border:none;color:#64748b;cursor:pointer;font-size:.88rem;font-weight:500;border-bottom:2px solid transparent;transition:.15s}
-    .tab-btn.active{color:#e2e8f0;border-bottom-color:#3b82f6}
-    .tab-content{padding:20px 22px;background:#080b12;display:none;min-height:200px}
-    .tab-content.active{display:block}
-
-    /* Errors tab */
-    .error-row{display:flex;gap:14px;align-items:flex-start;padding:12px 0;border-bottom:1px solid #0d1117}
-    .error-row:last-child{border-bottom:none}
-    .error-icon{font-size:1.1rem;flex-shrink:0;margin-top:2px}
-    .error-type{font-size:.78rem;font-weight:700;letter-spacing:.04em}
-    .error-msg{font-size:.85rem;color:#cbd5e1;margin-top:3px}
-    .error-time{font-size:.75rem;color:#475569;margin-top:4px}
-    .sev-error .error-type{color:#f43f5e}
-    .sev-critical .error-type{color:#ff0050}
-    .sev-warning .error-type{color:#f59e0b}
-    .sev-info .error-type{color:#3b82f6}
-    .raw-toggle{font-size:.72rem;color:#3b82f6;cursor:pointer;margin-top:4px;display:inline-block}
-    .raw-pre{background:#0d1117;border:1px solid #1e293b;border-radius:6px;padding:10px;font-size:.72rem;font-family:monospace;white-space:pre-wrap;word-break:break-all;color:#94a3b8;margin-top:6px;display:none}
-
-    /* Trades tab */
-    .pnl-positive{color:#10b981;font-weight:600}
-    .pnl-negative{color:#f43f5e;font-weight:600}
-
-    /* Misc */
-    .empty-state{text-align:center;padding:40px 0;color:#475569;font-size:.9rem}
-    .empty-state span{font-size:2rem;display:block;margin-bottom:8px}
-    .loading{text-align:center;padding:30px;color:#475569;font-size:.85rem}
-
-    /* Toast */
-    #toast{position:fixed;bottom:24px;right:24px;background:#1e293b;border-left:4px solid #3b82f6;color:#e2e8f0;padding:12px 18px;border-radius:10px;font-size:.88rem;opacity:0;transition:opacity .3s;z-index:999;pointer-events:none;max-width:320px}
-    #toast.show{opacity:1}
-
-    /* Refresh spinner */
-    .spin{display:inline-block;animation:spin 1s linear infinite;font-size:.8rem}
-    @keyframes spin{to{transform:rotate(360deg)}}
-
-    /* P&L Analytics & Charts */
-    .pnl-dash{background:#111827;border:1px solid #1e293b;border-radius:14px;padding:18px;margin-bottom:20px}
-    .pnl-kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px}
-    .pnl-kpi{background:#0d1117;border:1px solid #1e293b;border-radius:10px;padding:10px 12px}
-    .pnl-kpi-lbl{font-size:.72rem;color:#64748b;text-transform:uppercase;letter-spacing:.4px}
-    .pnl-kpi-val{font-size:1.05rem;font-weight:700;margin-top:4px;color:#e2e8f0}
-    .chart-tabs{display:flex;gap:8px;align-items:center}
-    .chart-tab-btn{padding:5px 12px;border-radius:7px;border:1px solid #334155;background:#0d1117;color:#94a3b8;font-size:.78rem;font-weight:600;cursor:pointer}
-    .chart-tab-btn.active{background:#2563eb;border-color:#2563eb;color:#fff}
-    .chart-box{background:#0d1117;border:1px solid #1e293b;border-radius:10px;padding:12px;min-height:190px;overflow-x:auto}
-
-    /* Config Modal */
-    .modal-backdrop{display:none;position:fixed;inset:0;background:rgba(2,6,23,.78);z-index:1000;align-items:center;justify-content:center;padding:16px}
-    .modal-backdrop.open{display:flex}
-    .modal-card{background:#111827;border:1px solid #334155;border-radius:14px;padding:22px;width:100%;max-width:460px;box-shadow:0 20px 50px rgba(0,0,0,.6)}
-    .modal-card h3{font-size:1rem;font-weight:700;color:#e2e8f0;margin-bottom:14px;display:flex;justify-content:space-between;align-items:center}
-    .table-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border-radius:12px;border:1px solid #1e293b;background:#0d1117}
-    @media (max-width:768px){
-      .container{padding:12px 10px}
-      .card{padding:18px 14px;border-radius:16px}
-      input,select{font-size:16px !important;min-height:42px}
-      .btn{min-height:36px;padding:7px 12px;font-size:.8rem}
-      .pnl-kpi-grid{grid-template-columns:1fr 1fr}
-      .section-header{gap:10px;margin-bottom:14px}
-      table{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch;white-space:nowrap}
-      .detail-header{flex-wrap:wrap;gap:8px;padding:12px 14px}
-      .tabs{overflow-x:auto;-webkit-overflow-scrolling:touch}
-      .tab-btn{padding:11px 14px;white-space:nowrap;font-size:.82rem}
+    :root {
+      --bg: #070b12;
+      --surface: #0f1623;
+      --surface-2: #161f30;
+      --surface-3: #1c273b;
+      --border: #1e293b;
+      --border-soft: rgba(148, 163, 184, 0.14);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --dim: #64748b;
+      --emerald: #10b981;
+      --emerald-soft: rgba(16, 185, 129, 0.14);
+      --blue: #3b82f6;
+      --blue-soft: rgba(59, 130, 246, 0.14);
+      --red: #f43f5e;
+      --red-soft: rgba(244, 63, 94, 0.14);
+      --amber: #f59e0b;
+      --amber-soft: rgba(245, 158, 11, 0.14);
+      --radius: 16px;
+      --nav-h: 66px;
     }
-    .cfg-field{margin-bottom:11px}
-    .cfg-field label{display:block;font-size:.75rem;color:#94a3b8;margin-bottom:4px;font-weight:600}
-    .cfg-field input{width:100%;padding:9px 11px;background:#0d1117;border:1px solid #334155;border-radius:8px;color:#e2e8f0;font-size:.86rem;font-family:monospace}
-    .cfg-field input:focus{outline:none;border-color:#3b82f6}
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      width: 100%;
+      max-width: 100%;
+      overflow-x: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      font-variant-numeric: tabular-nums;
+      -webkit-tap-highlight-color: transparent;
+      overscroll-behavior-y: contain;
+    }
+
+    body { min-height: 100vh; }
+
+    .hidden { display: none !important; }
+
+    /* ── Login Screen ── */
+    #login-section {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: max(24px, env(safe-area-inset-top)) 16px max(28px, env(safe-area-inset-bottom));
+    }
+
+    .login-inner {
+      width: 100%;
+      max-width: 400px;
+    }
+
+    .brand-hero {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      margin-bottom: 20px;
+      gap: 10px;
+    }
+
+    .brand-hero img {
+      width: 64px;
+      height: 64px;
+      border-radius: 18px;
+      object-fit: cover;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      box-shadow: 0 10px 28px rgba(16, 185, 129, 0.18);
+    }
+
+    .brand-hero h1 {
+      font-size: 1.32rem;
+      font-weight: 800;
+      background: linear-gradient(135deg, #34d399, #3b82f6);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+
+    /* ── App Shell ── */
+    #dashboard-section {
+      display: none;
+      width: 100%;
+      min-height: 100vh;
+    }
+
+    .app-shell {
+      display: flex;
+      min-height: 100vh;
+      width: 100%;
+    }
+
+    .sidebar { display: none; }
+
+    .main-area {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      padding-bottom: calc(var(--nav-h) + env(safe-area-inset-bottom) + 16px);
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 90;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: max(10px, env(safe-area-inset-top)) 14px 10px;
+      background: rgba(7, 11, 18, 0.92);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .topbar-logo {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      object-fit: cover;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      flex-shrink: 0;
+    }
+
+    .topbar-brand {
+      font-size: .98rem;
+      font-weight: 700;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .topbar-sub {
+      font-size: .7rem;
+      color: var(--muted);
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .pwa-install-btn {
+      display: none;
+      align-items: center;
+      gap: 5px;
+      min-height: 34px;
+      padding: 6px 11px;
+      border-radius: 999px;
+      border: 1px solid rgba(59, 130, 246, 0.45);
+      background: var(--blue-soft);
+      color: #93c5fd;
+      font-size: .74rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    #admin-badge { font-size: .72rem; color: var(--muted); display: none; }
+    #logout-btn {
+      display: none;
+      min-height: 36px;
+      padding: 6px 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      color: var(--text);
+      cursor: pointer;
+      font-size: .78rem;
+      font-weight: 600;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 14px 12px;
+    }
+
+    /* Bottom Navigation */
+    .bottom-nav {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 85;
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      height: calc(var(--nav-h) + env(safe-area-inset-bottom));
+      padding-bottom: env(safe-area-inset-bottom);
+      background: rgba(11, 17, 29, 0.96);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border-top: 1px solid var(--border);
+    }
+
+    .nav-btn {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      background: none;
+      border: none;
+      color: var(--dim);
+      font-size: .68rem;
+      font-weight: 600;
+      cursor: pointer;
+      min-height: 44px;
+      padding: 6px 2px;
+    }
+
+    .nav-btn svg {
+      width: 21px;
+      height: 21px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .nav-btn.active { color: var(--emerald); }
+    .nav-btn.active::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      width: 28px;
+      height: 3px;
+      border-radius: 0 0 4px 4px;
+      background: var(--emerald);
+    }
+
+    /* Cards & Controls */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      margin-bottom: 12px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+
+    .section-title {
+      font-size: .88rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: .05em;
+      color: var(--muted);
+    }
+
+    input, select {
+      width: 100%;
+      min-height: 46px;
+      padding: 10px 14px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 12px;
+      font-size: 16px;
+      margin-bottom: 12px;
+      outline: none;
+    }
+
+    input:focus, select:focus { border-color: var(--blue); }
+
+    .btn {
+      min-height: 44px;
+      padding: 9px 14px;
+      border: none;
+      border-radius: 12px;
+      cursor: pointer;
+      font-weight: 700;
+      font-size: .84rem;
+      color: #fff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: transform .12s, opacity .15s;
+    }
+
+    .btn:active { transform: scale(0.98); }
+    .btn-sm { min-height: 36px; padding: 6px 11px; font-size: .76rem; border-radius: 10px; }
+    .btn-primary { background: linear-gradient(135deg, #2563eb, #1d4ed8); }
+    .btn-success { background: linear-gradient(135deg, #10b981, #059669); color: #03150e; }
+    .btn-danger { background: linear-gradient(135deg, #f43f5e, #e11d48); }
+    .btn-warn { background: linear-gradient(135deg, #f59e0b, #d97706); color: #1f1300; }
+    .btn-ghost { background: var(--surface-2); border: 1px solid var(--border); color: var(--text); }
+    .btn-full { width: 100%; }
+
+    #login-msg { color: var(--red); font-size: .82rem; margin-top: 8px; min-height: 18px; }
+
+    /* KPI Grids */
+    .pnl-kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .pnl-kpi {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 12px;
+      min-width: 0;
+    }
+
+    .pnl-kpi-lbl {
+      font-size: .68rem;
+      color: var(--dim);
+      text-transform: uppercase;
+      letter-spacing: .04em;
+    }
+
+    .pnl-kpi-val {
+      font-size: 1.05rem;
+      font-weight: 800;
+      margin-top: 4px;
+      color: var(--text);
+    }
+
+    .chart-tabs { display: flex; gap: 6px; align-items: center; }
+    .chart-tab-btn {
+      min-height: 34px;
+      padding: 5px 11px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--muted);
+      font-size: .76rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .chart-tab-btn.active { background: var(--blue); border-color: var(--blue); color: #fff; }
+    .chart-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 10px;
+      min-height: 175px;
+      overflow-x: auto;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: .7rem;
+      font-weight: 700;
+    }
+    .badge-pending { background: var(--amber-soft); color: #fbbf24; }
+    .badge-approved, .badge-open { background: var(--emerald-soft); color: #10b981; }
+    .badge-blocked { background: var(--red-soft); color: #f43f5e; }
+    .badge-closed { background: var(--surface-2); color: var(--muted); }
+
+    .pnl-positive { color: var(--emerald); font-weight: 700; }
+    .pnl-negative { color: var(--red); font-weight: 700; }
+
+    /* Mobile Client & Trade Cards */
+    .cards-stack { display: flex; flex-direction: column; gap: 10px; }
+    .client-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 15px;
+      padding: 14px;
+    }
+    .client-card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .client-kv-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      padding: 8px 0;
+      border-top: 1px solid var(--border-soft);
+      border-bottom: 1px solid var(--border-soft);
+      margin-bottom: 10px;
+      font-size: .78rem;
+    }
+    .client-kv .k { font-size: .64rem; color: var(--dim); text-transform: uppercase; }
+    .client-kv .v { font-weight: 600; margin-top: 2px; }
+    .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+
+    /* Desktop Table hidden on mobile */
+    .desktop-table-wrap { display: none; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { padding: 12px 10px; text-align: left; font-size: .84rem; border-bottom: 1px solid var(--border); }
+    th { color: var(--dim); font-size: .72rem; text-transform: uppercase; letter-spacing: .05em; }
+    .mono { font-family: monospace; font-size: .78rem; color: var(--muted); }
+
+    /* User Detail Drawer / Modal */
+    #detail-panel {
+      display: none;
+      margin-top: 14px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      background: var(--surface);
+    }
+    .detail-header {
+      background: var(--surface-2);
+      padding: 14px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .detail-header h3 { font-size: .95rem; font-weight: 700; }
+    .tabs { display: flex; overflow-x: auto; border-bottom: 1px solid var(--border); background: var(--surface); }
+    .tab-btn {
+      min-height: 44px;
+      padding: 10px 16px;
+      background: none;
+      border: none;
+      color: var(--muted);
+      cursor: pointer;
+      font-size: .82rem;
+      font-weight: 600;
+      border-bottom: 2px solid transparent;
+      white-space: nowrap;
+    }
+    .tab-btn.active { color: var(--text); border-bottom-color: var(--blue); }
+    .tab-content { padding: 14px; background: var(--bg); display: none; min-height: 180px; }
+    .tab-content.active { display: block; }
+
+    .error-row { display: flex; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+    .error-type { font-size: .76rem; font-weight: 700; }
+    .error-msg { font-size: .82rem; color: #cbd5e1; margin-top: 3px; }
+    .error-time { font-size: .72rem; color: var(--dim); margin-top: 4px; }
+    .sev-error .error-type { color: var(--red); }
+    .sev-critical .error-type { color: #ff0050; }
+    .sev-warning .error-type { color: var(--amber); }
+    .sev-info .error-type { color: var(--blue); }
+    .raw-toggle { font-size: .72rem; color: var(--blue); cursor: pointer; margin-top: 4px; display: inline-block; }
+    .raw-pre { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-size: .72rem; font-family: monospace; white-space: pre-wrap; word-break: break-all; color: var(--muted); margin-top: 6px; display: none; }
+
+    .empty-state { text-align: center; padding: 32px 10px; color: var(--dim); font-size: .86rem; }
+    .empty-state span { font-size: 1.8rem; display: block; margin-bottom: 6px; }
+    .loading { text-align: center; padding: 24px; color: var(--dim); font-size: .84rem; }
+
+    #toast {
+      position: fixed;
+      left: 50%;
+      bottom: calc(var(--nav-h) + env(safe-area-inset-bottom) + 14px);
+      transform: translateX(-50%);
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--blue);
+      color: var(--text);
+      padding: 10px 16px;
+      border-radius: 12px;
+      font-size: .82rem;
+      font-weight: 600;
+      opacity: 0;
+      transition: opacity .25s;
+      z-index: 1200;
+      pointer-events: none;
+      max-width: calc(100vw - 24px);
+    }
+    #toast.show { opacity: 1; }
+
+    .spin { display: inline-block; animation: spin 1s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .modal-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.8);
+      z-index: 1000;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 20px;
+      width: 100%;
+      max-width: 440px;
+      max-height: 90vh;
+      overflow-y: auto;
+    }
+    .modal-card h3 { font-size: .98rem; font-weight: 700; margin-bottom: 14px; display: flex; justify-content: space-between; align-items: center; }
+    .cfg-field label { display: block; font-size: .72rem; color: var(--muted); text-transform: uppercase; margin-bottom: 4px; }
+
+    /* ── Desktop Layout (>= 900px) ── */
+    @media (min-width: 900px) {
+      .bottom-nav { display: none; }
+      .sidebar {
+        display: flex;
+        flex-direction: column;
+        width: 240px;
+        flex-shrink: 0;
+        background: var(--surface);
+        border-right: 1px solid var(--border);
+        padding: 18px 14px;
+        position: sticky;
+        top: 0;
+        height: 100vh;
+      }
+      .sidebar-brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 4px 6px 18px;
+        border-bottom: 1px solid var(--border);
+        margin-bottom: 14px;
+      }
+      .sidebar-brand img { width: 40px; height: 40px; border-radius: 12px; object-fit: cover; }
+      .sidebar-nav { display: flex; flex-direction: column; gap: 6px; flex: 1; }
+      .side-btn {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-height: 44px;
+        padding: 10px 12px;
+        border-radius: 12px;
+        border: none;
+        background: transparent;
+        color: var(--muted);
+        font-size: .88rem;
+        font-weight: 600;
+        cursor: pointer;
+        text-align: left;
+      }
+      .side-btn svg { width: 19px; height: 19px; stroke: currentColor; fill: none; stroke-width: 2; }
+      .side-btn.active { background: var(--emerald-soft); color: var(--emerald); }
+      .main-area { padding-bottom: 28px; }
+      .container { padding: 20px 24px; }
+      .pnl-kpi-grid { grid-template-columns: repeat(5, 1fr); }
+      .desktop-table-wrap { display: block; overflow-x: auto; }
+      #users-cards-mobile { display: none; }
+      #toast { bottom: 24px; }
+    }
   </style>
 </head>
 <body>
 
-<div class="topbar">
-  <span class="topbar-brand" style="display:inline-flex;align-items:center;gap:10px"><img src="/static/icons/icon-192.png" alt="Logo" style="width:28px;height:28px;border-radius:8px;object-fit:cover"> CubePlus Admin</span>
-  <div class="topbar-right">
-    <button type="button" id="admin-pwa-install-btn" class="pwa-install-btn">📲 Install App</button>
-    <span id="admin-badge"></span>
-    <button id="logout-btn" onclick="adminLogout()">Logout</button>
-  </div>
-</div>
-
-<div class="container">
-  <!-- LOGIN -->
+  <!-- ADMIN LOGIN -->
   <div id="login-section">
-    <div class="card">
-      <h2>Admin Login</h2>
-      <input type="text" id="admin-username" placeholder="Username" onkeydown="if(event.key==='Enter')adminLogin()">
-      <input type="password" id="admin-password" placeholder="Password" onkeydown="if(event.key==='Enter')adminLogin()">
-      <button class="btn btn-primary btn-full" onclick="adminLogin()">Login</button>
-      <div id="login-msg"></div>
-    </div>
-  </div>
-
-  <!-- DASHBOARD -->
-  <div id="dashboard-section">
-    <div class="section-header" style="flex-wrap:wrap;gap:12px">
-      <span class="section-title">Users Dashboard</span>
-      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-        <select id="strategy-filter" onchange="fetchUsers()" style="padding:8px 12px;background:#0d1117;border:1px solid #334155;color:#e2e8f0;border-radius:8px;font-size:.85rem">
-          <option value="">All Strategies</option>
-          <option value="strategy_one">Strategy 1</option>
-          <option value="strategy_two">Strategy 2</option>
-          <option value="strategy_three">Strategy 3</option>
-        </select>
-        <button class="btn btn-danger" onclick="exitAllTrades()">🛑 EXIT ALL TRADES</button>
-        <button class="btn btn-ghost" onclick="fetchUsers()"><span id="refresh-icon">↻</span> Refresh</button>
-      </div>
-    </div>
-
-    <div id="exit-all-summary" style="display:none;margin-bottom:18px;padding:14px 18px;border-radius:12px;background:#0d1117;border:1px solid #334155;font-size:.85rem"></div>
-
-    <!-- ALL-USERS P&L DASHBOARD & CHARTS -->
-    <div class="pnl-dash" id="global-pnl-dash">
-      <div id="admin-md-health-bar" style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:12px;padding:8px 12px;background:#0d1117;border:1px solid #1e293b;border-radius:8px;font-size:.78rem;color:#94a3b8">
-        <span id="adm-md-nifty">NIFTY: Checking…</span>
-        <span id="adm-md-bnf">BANKNIFTY: Checking…</span>
-      </div>
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
-        <span class="section-title" style="font-size:.98rem">📊 Overall P&amp;L Dashboard (All Users)</span>
-        <div class="chart-tabs">
-          <button class="chart-tab-btn active" id="g-chart-btn-daily" onclick="setGlobalChartMode('daily')">Daily</button>
-          <button class="chart-tab-btn" id="g-chart-btn-weekly" onclick="setGlobalChartMode('weekly')">Weekly</button>
-          <button class="chart-tab-btn" id="g-chart-btn-monthly" onclick="setGlobalChartMode('monthly')">Monthly</button>
+    <div class="login-inner">
+      <div class="brand-hero">
+        <img src="/static/icons/icon-192.png" alt="CubePlus Admin Logo">
+        <div>
+          <h1>CubePlus Admin</h1>
+          <p style="font-size:.8rem;color:var(--muted)">Operations &amp; Risk Control Console</p>
         </div>
       </div>
-      <div class="pnl-kpi-grid" id="global-pnl-kpis">
-        <div class="pnl-kpi"><div class="pnl-kpi-lbl">Overall Realized P&amp;L</div><div class="pnl-kpi-val" id="g-kpi-overall">₹0.00</div></div>
-        <div class="pnl-kpi"><div class="pnl-kpi-lbl">Today P&amp;L</div><div class="pnl-kpi-val" id="g-kpi-today">₹0.00</div></div>
-        <div class="pnl-kpi"><div class="pnl-kpi-lbl">Weekly P&amp;L</div><div class="pnl-kpi-val" id="g-kpi-week">₹0.00</div></div>
-        <div class="pnl-kpi"><div class="pnl-kpi-lbl">Monthly P&amp;L</div><div class="pnl-kpi-val" id="g-kpi-month">₹0.00</div></div>
-        <div class="pnl-kpi"><div class="pnl-kpi-lbl">Closed Trades / Win%</div><div class="pnl-kpi-val" id="g-kpi-trades">0 · 0%</div></div>
+      <div class="card">
+        <div class="card-header"><span class="section-title">Admin Sign In</span></div>
+        <input type="text" id="admin-username" placeholder="Username" onkeydown="if(event.key==='Enter')adminLogin()">
+        <input type="password" id="admin-password" placeholder="Password" onkeydown="if(event.key==='Enter')adminLogin()">
+        <button class="btn btn-success btn-full" onclick="adminLogin()">Sign In →</button>
+        <div id="login-msg"></div>
       </div>
-      <div class="chart-box" id="global-pnl-chart"><div class="loading">Loading P&amp;L chart…</div></div>
     </div>
+  </div>
 
-    <div class="card" style="padding:0;overflow:hidden">
-      <table>
-        <thead>
-          <tr>
-            <th>User ID</th>
-            <th>Name</th>
-            <th>Bot Status</th>
-            <th>Strategy</th>
-            <th>Overall P&amp;L</th>
-            <th>Open Position (Entry / LTP / SL / Tgt)</th>
-            <th>Broker Status</th>
-            <th>Actions</th>
-          </tr>
-        </thead>
-        <tbody id="users-table"><tr><td colspan="8" class="loading">Loading users…</td></tr></tbody>
-      </table>
-    </div>
-
-    <!-- PER-USER DETAIL PANEL -->
-    <div id="detail-panel">
-      <div class="detail-header">
-        <h3 id="detail-title">User Details</h3>
-        <button class="btn btn-ghost" style="padding:5px 12px;font-size:.8rem" onclick="closeDetail()">✕ Close</button>
-      </div>
-      <div class="tabs">
-        <button class="tab-btn active" id="tab-errors-btn" onclick="switchTab('errors')">📛 Errors</button>
-        <button class="tab-btn" id="tab-strategy-btn" onclick="switchTab('strategy')">📈 Strategy Signals</button>
-        <button class="tab-btn" id="tab-broker-btn" onclick="switchTab('broker')">💰 Broker Trades (Real)</button>
-        <button class="tab-btn" id="tab-pnl-btn" onclick="switchTab('pnl')">📊 P&amp;L Charts</button>
-      </div>
-      <div id="tab-errors" class="tab-content active">
-        <div id="errors-body" class="loading">Loading…</div>
-      </div>
-      <div id="tab-strategy" class="tab-content">
-        <div id="strategy-body" class="loading">Loading…</div>
-      </div>
-      <div id="tab-broker" class="tab-content">
-        <div id="broker-body" class="loading">Loading…</div>
-      </div>
-      <div id="tab-pnl" class="tab-content">
-        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
-          <span style="font-size:.9rem;font-weight:600;color:#cbd5e1">Client P&amp;L Performance</span>
-          <div class="chart-tabs">
-            <button class="chart-tab-btn active" id="u-chart-btn-daily" onclick="setUserChartMode('daily')">Daily</button>
-            <button class="chart-tab-btn" id="u-chart-btn-weekly" onclick="setUserChartMode('weekly')">Weekly</button>
-            <button class="chart-tab-btn" id="u-chart-btn-monthly" onclick="setUserChartMode('monthly')">Monthly</button>
+  <!-- ADMIN APP SHELL -->
+  <div id="dashboard-section">
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="sidebar-brand">
+          <img src="/static/icons/icon-192.png" alt="CubePlus Logo">
+          <div>
+            <div style="font-weight:800;font-size:.95rem">CubePlus Admin</div>
+            <div style="font-size:.7rem;color:var(--muted)">Control Console</div>
           </div>
         </div>
-        <div class="pnl-kpi-grid">
-          <div class="pnl-kpi"><div class="pnl-kpi-lbl">Overall Realized P&amp;L</div><div class="pnl-kpi-val" id="u-kpi-overall">₹0.00</div></div>
-          <div class="pnl-kpi"><div class="pnl-kpi-lbl">Today P&amp;L</div><div class="pnl-kpi-val" id="u-kpi-today">₹0.00</div></div>
-          <div class="pnl-kpi"><div class="pnl-kpi-lbl">Weekly P&amp;L</div><div class="pnl-kpi-val" id="u-kpi-week">₹0.00</div></div>
-          <div class="pnl-kpi"><div class="pnl-kpi-lbl">Monthly P&amp;L</div><div class="pnl-kpi-val" id="u-kpi-month">₹0.00</div></div>
-          <div class="pnl-kpi"><div class="pnl-kpi-lbl">Closed Trades / Win%</div><div class="pnl-kpi-val" id="u-kpi-trades">0 · 0%</div></div>
+        <nav class="sidebar-nav">
+          <button class="side-btn active" data-adm-tab="overview" onclick="switchAdminTab('overview')">
+            <svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V21a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
+            Overview
+          </button>
+          <button class="side-btn" data-adm-tab="clients" onclick="switchAdminTab('clients')">
+            <svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            Clients
+          </button>
+          <button class="side-btn" data-adm-tab="trades" onclick="switchAdminTab('trades')">
+            <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18"/></svg>
+            Trades
+          </button>
+          <button class="side-btn" data-adm-tab="analytics" onclick="switchAdminTab('analytics')">
+            <svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="m7 15 4-4 4 3 5-6"/></svg>
+            Analytics
+          </button>
+          <button class="side-btn" data-adm-tab="settings" onclick="switchAdminTab('settings')">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            Settings
+          </button>
+        </nav>
+      </aside>
+
+      <div class="main-area">
+        <header class="topbar">
+          <div class="topbar-left">
+            <img src="/static/icons/icon-192.png" alt="Logo" class="topbar-logo">
+            <div>
+              <div class="topbar-brand" id="adm-topbar-title">Overview</div>
+              <div class="topbar-sub">CubePlus Admin</div>
+            </div>
+          </div>
+          <div class="topbar-right">
+            <button type="button" id="admin-pwa-install-btn" class="pwa-install-btn">📲 Install</button>
+            <button class="btn btn-ghost btn-sm" onclick="fetchUsers()"><span id="refresh-icon">↻</span></button>
+            <span id="admin-badge"></span>
+            <button id="logout-btn" onclick="adminLogout()">Logout</button>
+          </div>
+        </header>
+
+        <div class="container">
+          <!-- 1. OVERVIEW TAB -->
+          <section id="adm-tab-overview">
+            <div class="pnl-kpi-grid">
+              <div class="pnl-kpi"><div class="pnl-kpi-lbl">Total Clients</div><div class="pnl-kpi-val" id="ov-total-clients">0</div></div>
+              <div class="pnl-kpi"><div class="pnl-kpi-lbl">Active Clients</div><div class="pnl-kpi-val" id="ov-active-clients">0</div></div>
+              <div class="pnl-kpi"><div class="pnl-kpi-lbl">Running Bots</div><div class="pnl-kpi-val" id="ov-running-bots">0</div></div>
+              <div class="pnl-kpi"><div class="pnl-kpi-lbl">Open Trades</div><div class="pnl-kpi-val" id="ov-open-trades">0</div></div>
+              <div class="pnl-kpi"><div class="pnl-kpi-lbl">Today's P&amp;L</div><div class="pnl-kpi-val" id="ov-today-pnl">₹0.00</div></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <span class="section-title">Market Data &amp; System Health</span>
+              </div>
+              <div id="admin-md-health-bar" style="display:flex;flex-direction:column;gap:8px;font-size:.82rem;color:var(--muted)">
+                <div id="adm-md-nifty" style="padding:10px 12px;background:var(--bg);border:1px solid var(--border);border-radius:12px">NIFTY: Checking…</div>
+                <div id="adm-md-bnf" style="padding:10px 12px;background:var(--bg);border:1px solid var(--border);border-radius:12px">BANKNIFTY: Checking…</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header"><span class="section-title">Quick Actions</span></div>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                <button class="btn btn-primary" onclick="switchAdminTab('clients')">👥 Manage Clients</button>
+                <button class="btn btn-danger" onclick="exitAllTrades()">🛑 EXIT ALL TRADES</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- 2. CLIENTS TAB -->
+          <section id="adm-tab-clients" class="hidden">
+            <div class="card">
+              <div class="card-header">
+                <span class="section-title">Clients</span>
+                <select id="strategy-filter" onchange="fetchUsers()" style="width:auto;min-height:38px;margin-bottom:0;padding:6px 12px;font-size:.82rem">
+                  <option value="">All Strategies</option>
+                  <option value="strategy_one">Strategy 1</option>
+                  <option value="strategy_two">Strategy 2</option>
+                  <option value="strategy_three">Strategy 3</option>
+                </select>
+              </div>
+
+              <!-- Mobile Client Cards -->
+              <div id="users-cards-mobile" class="cards-stack">
+                <div class="loading">Loading clients…</div>
+              </div>
+
+              <!-- Desktop Clients Table -->
+              <div class="desktop-table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>User ID</th>
+                      <th>Name</th>
+                      <th>Bot Status</th>
+                      <th>Strategy</th>
+                      <th>Overall P&amp;L</th>
+                      <th>Open Position (Entry / LTP / SL / Tgt)</th>
+                      <th>Broker Status</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="users-table"><tr><td colspan="8" class="loading">Loading users…</td></tr></tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- PER-USER DETAIL PANEL -->
+            <div id="detail-panel">
+              <div class="detail-header">
+                <h3 id="detail-title">User Details</h3>
+                <button class="btn btn-ghost btn-sm" onclick="closeDetail()">✕ Close</button>
+              </div>
+              <div class="tabs">
+                <button class="tab-btn active" id="tab-errors-btn" onclick="switchTab('errors')">📛 Errors</button>
+                <button class="tab-btn" id="tab-strategy-btn" onclick="switchTab('strategy')">📈 Strategy Signals</button>
+                <button class="tab-btn" id="tab-broker-btn" onclick="switchTab('broker')">💰 Broker Trades (Real)</button>
+                <button class="tab-btn" id="tab-pnl-btn" onclick="switchTab('pnl')">📊 P&amp;L Charts</button>
+              </div>
+              <div id="tab-errors" class="tab-content active">
+                <div id="errors-body" class="loading">Loading…</div>
+              </div>
+              <div id="tab-strategy" class="tab-content">
+                <div id="strategy-body" class="loading">Loading…</div>
+              </div>
+              <div id="tab-broker" class="tab-content">
+                <div id="broker-body" class="loading">Loading…</div>
+              </div>
+              <div id="tab-pnl" class="tab-content">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
+                  <span style="font-size:.88rem;font-weight:700">Client P&amp;L Performance</span>
+                  <div class="chart-tabs">
+                    <button class="chart-tab-btn active" id="u-chart-btn-daily" onclick="setUserChartMode('daily')">Daily</button>
+                    <button class="chart-tab-btn" id="u-chart-btn-weekly" onclick="setUserChartMode('weekly')">Weekly</button>
+                    <button class="chart-tab-btn" id="u-chart-btn-monthly" onclick="setUserChartMode('monthly')">Monthly</button>
+                  </div>
+                </div>
+                <div class="pnl-kpi-grid">
+                  <div class="pnl-kpi"><div class="pnl-kpi-lbl">Overall Realized P&amp;L</div><div class="pnl-kpi-val" id="u-kpi-overall">₹0.00</div></div>
+                  <div class="pnl-kpi"><div class="pnl-kpi-lbl">Today P&amp;L</div><div class="pnl-kpi-val" id="u-kpi-today">₹0.00</div></div>
+                  <div class="pnl-kpi"><div class="pnl-kpi-lbl">Weekly P&amp;L</div><div class="pnl-kpi-val" id="u-kpi-week">₹0.00</div></div>
+                  <div class="pnl-kpi"><div class="pnl-kpi-lbl">Monthly P&amp;L</div><div class="pnl-kpi-val" id="u-kpi-month">₹0.00</div></div>
+                  <div class="pnl-kpi"><div class="pnl-kpi-lbl">Closed Trades / Win%</div><div class="pnl-kpi-val" id="u-kpi-trades">0 · 0%</div></div>
+                </div>
+                <div class="chart-box" id="user-pnl-chart"><div class="loading">Select a user to view charts…</div></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 3. TRADES TAB -->
+          <section id="adm-tab-trades" class="hidden">
+            <div class="card">
+              <div class="card-header">
+                <span class="section-title">Active Open Trades</span>
+                <button class="btn btn-danger btn-sm" onclick="exitAllTrades()">🛑 EXIT ALL TRADES</button>
+              </div>
+              <div id="exit-all-summary" style="display:none;margin-bottom:14px;padding:12px 14px;border-radius:12px;background:var(--bg);border:1px solid var(--border);font-size:.82rem"></div>
+              <div id="admin-open-trades-feed" class="cards-stack">
+                <div class="empty-state"><span>📭</span>No active open trades</div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 4. ANALYTICS TAB -->
+          <section id="adm-tab-analytics" class="hidden">
+            <div class="card" id="global-pnl-dash">
+              <div class="card-header">
+                <span class="section-title">📊 Overall P&amp;L Dashboard (All Users)</span>
+                <div class="chart-tabs">
+                  <button class="chart-tab-btn active" id="g-chart-btn-daily" onclick="setGlobalChartMode('daily')">Daily</button>
+                  <button class="chart-tab-btn" id="g-chart-btn-weekly" onclick="setGlobalChartMode('weekly')">Weekly</button>
+                  <button class="chart-tab-btn" id="g-chart-btn-monthly" onclick="setGlobalChartMode('monthly')">Monthly</button>
+                </div>
+              </div>
+              <div class="pnl-kpi-grid" id="global-pnl-kpis">
+                <div class="pnl-kpi"><div class="pnl-kpi-lbl">Overall Realized P&amp;L</div><div class="pnl-kpi-val" id="g-kpi-overall">₹0.00</div></div>
+                <div class="pnl-kpi"><div class="pnl-kpi-lbl">Today P&amp;L</div><div class="pnl-kpi-val" id="g-kpi-today">₹0.00</div></div>
+                <div class="pnl-kpi"><div class="pnl-kpi-lbl">Weekly P&amp;L</div><div class="pnl-kpi-val" id="g-kpi-week">₹0.00</div></div>
+                <div class="pnl-kpi"><div class="pnl-kpi-lbl">Monthly P&amp;L</div><div class="pnl-kpi-val" id="g-kpi-month">₹0.00</div></div>
+                <div class="pnl-kpi"><div class="pnl-kpi-lbl">Closed Trades / Win%</div><div class="pnl-kpi-val" id="g-kpi-trades">0 · 0%</div></div>
+              </div>
+              <div class="chart-box" id="global-pnl-chart"><div class="loading">Loading P&amp;L chart…</div></div>
+            </div>
+          </section>
+
+          <!-- 5. SETTINGS TAB -->
+          <section id="adm-tab-settings" class="hidden">
+            <div class="card">
+              <div class="card-header"><span class="section-title">Admin Session &amp; Controls</span></div>
+              <div class="pnl-kpi-grid" style="margin-bottom:14px">
+                <div class="pnl-kpi"><div class="pnl-kpi-lbl">Session</div><div class="pnl-kpi-val" id="adm-settings-user">Admin</div></div>
+                <div class="pnl-kpi"><div class="pnl-kpi-lbl">Auto Refresh</div><div class="pnl-kpi-val">8s Live</div></div>
+              </div>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                <button class="btn btn-primary" onclick="fetchUsers()">↻ Refresh All Data</button>
+                <button class="btn btn-danger" onclick="adminLogout()">Logout Admin</button>
+              </div>
+            </div>
+          </section>
         </div>
-        <div class="chart-box" id="user-pnl-chart"><div class="loading">Select a user to view charts…</div></div>
+      </div>
+    </div>
+
+    <!-- Fixed Mobile Bottom Navigation -->
+    <nav class="bottom-nav">
+      <button class="nav-btn active" data-adm-tab="overview" onclick="switchAdminTab('overview')">
+        <svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V21a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
+        <span>Overview</span>
+      </button>
+      <button class="nav-btn" data-adm-tab="clients" onclick="switchAdminTab('clients')">
+        <svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg>
+        <span>Clients</span>
+      </button>
+      <button class="nav-btn" data-adm-tab="trades" onclick="switchAdminTab('trades')">
+        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18"/></svg>
+        <span>Trades</span>
+      </button>
+      <button class="nav-btn" data-adm-tab="analytics" onclick="switchAdminTab('analytics')">
+        <svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="m7 15 4-4 4 3 5-6"/></svg>
+        <span>Analytics</span>
+      </button>
+      <button class="nav-btn" data-adm-tab="settings" onclick="switchAdminTab('settings')">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span>Settings</span>
+      </button>
+    </nav>
+  </div>
+
+  <div id="toast"></div>
+
+  <!-- CLIENT CONFIG VIEW/EDIT MODAL -->
+  <div class="modal-backdrop" id="config-modal" onclick="if(event.target===this)closeConfigModal()">
+    <div class="modal-card">
+      <h3>
+        <span id="cfg-modal-title">🔑 Client Config</span>
+        <button class="btn btn-ghost btn-sm" onclick="closeConfigModal()">✕</button>
+      </h3>
+      <div id="cfg-modal-loading" class="loading" style="display:none">Loading config…</div>
+      <div id="cfg-modal-form">
+        <div class="cfg-field">
+          <label>Account Password</label>
+          <input type="text" id="cfg-password" placeholder="Platform login password">
+        </div>
+        <div class="cfg-field">
+          <label>Tradejini Client ID</label>
+          <input type="text" id="cfg-client-id" placeholder="e.g. MANJ767634">
+        </div>
+        <div class="cfg-field">
+          <label>Tradejini API Key</label>
+          <input type="text" id="cfg-api-key" placeholder="API Key">
+        </div>
+        <div class="cfg-field">
+          <label>TOTP Secret</label>
+          <input type="text" id="cfg-totp-secret" placeholder="TOTP Secret">
+        </div>
+        <div class="cfg-field">
+          <label>Trading PIN</label>
+          <input type="text" id="cfg-trading-pin" placeholder="Trading PIN">
+        </div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
+          <button class="btn btn-ghost" onclick="closeConfigModal()">Cancel</button>
+          <button class="btn btn-primary" onclick="saveClientConfig()">💾 Save Changes</button>
+        </div>
       </div>
     </div>
   </div>
-</div>
-
-<div id="toast"></div>
-
-<!-- CLIENT CONFIG VIEW/EDIT MODAL -->
-<div class="modal-backdrop" id="config-modal" onclick="if(event.target===this)closeConfigModal()">
-  <div class="modal-card">
-    <h3>
-      <span id="cfg-modal-title">🔑 Client Config</span>
-      <button class="btn btn-ghost" style="padding:3px 9px;font-size:.78rem" onclick="closeConfigModal()">✕</button>
-    </h3>
-    <div id="cfg-modal-loading" class="loading" style="display:none">Loading config…</div>
-    <div id="cfg-modal-form">
-      <div class="cfg-field">
-        <label>Account Password</label>
-        <input type="text" id="cfg-password" placeholder="Platform login password">
-      </div>
-      <div class="cfg-field">
-        <label>Tradejini Client ID</label>
-        <input type="text" id="cfg-client-id" placeholder="e.g. MANJ767634">
-      </div>
-      <div class="cfg-field">
-        <label>Tradejini API Key</label>
-        <input type="text" id="cfg-api-key" placeholder="API Key">
-      </div>
-      <div class="cfg-field">
-        <label>TOTP Secret</label>
-        <input type="text" id="cfg-totp-secret" placeholder="TOTP Secret">
-      </div>
-      <div class="cfg-field">
-        <label>Trading PIN</label>
-        <input type="text" id="cfg-trading-pin" placeholder="Trading PIN">
-      </div>
-      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:16px">
-        <button class="btn btn-ghost" onclick="closeConfigModal()">Cancel</button>
-        <button class="btn btn-primary" onclick="saveClientConfig()">💾 Save Changes</button>
-      </div>
-    </div>
-  </div>
-</div>
 
 <script>
 let adminToken = localStorage.getItem('admin_token');
 let refreshInterval = null;
 let activeDetailUser = null;
 let activeTab = 'errors';
+let currentAdminTab = 'overview';
 let globalAnalyticsCache = null;
 let globalChartMode = 'daily';
 let userAnalyticsCache = null;
 let userChartMode = 'daily';
+
+const ADM_TAB_TITLES = {
+  overview: 'Overview',
+  clients: 'Clients',
+  trades: 'Trades',
+  analytics: 'Analytics',
+  settings: 'Settings'
+};
+
+function switchAdminTab(tab) {
+  if (!ADM_TAB_TITLES[tab]) tab = 'overview';
+  currentAdminTab = tab;
+  Object.keys(ADM_TAB_TITLES).forEach(t => {
+    const sec = document.getElementById(`adm-tab-${t}`);
+    if (sec) sec.classList.toggle('hidden', t !== tab);
+  });
+  document.querySelectorAll('[data-adm-tab]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.admTab === tab);
+  });
+  const titleEl = document.getElementById('adm-topbar-title');
+  if (titleEl) titleEl.textContent = ADM_TAB_TITLES[tab];
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
 
 function fmtInr(v) {
   const n = Number(v || 0);
@@ -323,23 +928,23 @@ function renderPnlSvgChart(containerId, series) {
   const box = document.getElementById(containerId);
   if (!box) return;
   if (!series || !series.length) {
-    box.innerHTML = '<div class="empty-state" style="padding:28px 0"><span>📊</span>No closed trades for this period yet</div>';
+    box.innerHTML = '<div class="empty-state" style="padding:24px 0"><span>📊</span>No closed trades for this period yet</div>';
     return;
   }
   const maxAbs = Math.max(100, ...series.map(d => Math.abs(Number(d.pnl || 0))));
-  const barW = Math.max(32, Math.floor(620 / Math.max(series.length, 1)));
-  const svgW = Math.max(660, series.length * (barW + 14) + 50);
-  const svgH = 180;
-  const zeroY = 92;
-  const maxBarH = 66;
+  const svgW = Math.max(320, series.length * 52 + 40);
+  const barW = Math.min(34, Math.max(20, Math.floor((svgW - 50) / Math.max(series.length, 1)) - 12));
+  const svgH = 165;
+  const zeroY = 85;
+  const maxBarH = 56;
   const bars = series.map((d, idx) => {
     const val = Number(d.pnl || 0);
     const h = Math.max(3, Math.round((Math.abs(val) / maxAbs) * maxBarH));
-    const x = 28 + idx * (barW + 14);
+    const x = 22 + idx * (barW + 14);
     const y = val >= 0 ? (zeroY - h) : zeroY;
     const color = val >= 0 ? '#10b981' : '#f43f5e';
     const valText = `${val >= 0 ? '+' : '-'}₹${Math.abs(val).toFixed(0)}`;
-    const valY = val >= 0 ? (y - 5) : (y + h + 12);
+    const valY = val >= 0 ? (y - 6) : (y + h + 12);
     return `
       <g>
         <title>${escHtml(d.label)}: ${fmtInr(val)} (${d.trades} trades)</title>
@@ -348,30 +953,35 @@ function renderPnlSvgChart(containerId, series) {
         <text x="${x + barW/2}" y="${svgH - 8}" text-anchor="middle" font-size="10" fill="#94a3b8">${escHtml(d.label)}</text>
       </g>`;
   }).join('');
-  box.innerHTML = `<svg width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}" style="display:block;min-width:100%">
-    <line x1="16" y1="${zeroY}" x2="${svgW - 16}" y2="${zeroY}" stroke="#334155" stroke-dasharray="3,3"></line>
+  box.innerHTML = `<svg width="100%" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}" preserveAspectRatio="xMidYMid meet" style="display:block">
+    <line x1="12" y1="${zeroY}" x2="${svgW - 12}" y2="${zeroY}" stroke="#334155" stroke-dasharray="3,3"></line>
     ${bars}
   </svg>`;
 }
 
 function applyAnalyticsKpis(prefix, analytics) {
-  const s = (analytics && analytics.summary) ? analytics.summary : {};
-  const setKpi = (id, val, isPnl = true) => {
+  const s = (analytics && analytics.summary) || {};
+  const setVal = (id, v, isMoney = true) => {
     const el = document.getElementById(id);
     if (!el) return;
-    if (isPnl) {
-      const num = Number(val || 0);
-      el.textContent = fmtInr(num);
-      el.style.color = num > 0 ? '#10b981' : (num < 0 ? '#f43f5e' : '#e2e8f0');
-    } else {
-      el.textContent = val;
-    }
+    if (!isMoney) { el.textContent = v; return; }
+    const n = Number(v || 0);
+    el.textContent = fmtInr(n);
+    el.className = 'pnl-kpi-val ' + (n >= 0 ? 'pnl-positive' : 'pnl-negative');
   };
-  setKpi(`${prefix}-kpi-overall`, s.overall_realized_pnl || 0);
-  setKpi(`${prefix}-kpi-today`, s.today_pnl || 0);
-  setKpi(`${prefix}-kpi-week`, s.week_pnl || 0);
-  setKpi(`${prefix}-kpi-month`, s.month_pnl || 0);
-  setKpi(`${prefix}-kpi-trades`, `${s.closed_trades || 0} · ${s.win_rate || 0}%`, false);
+  setVal(`${prefix}-kpi-overall`, s.overall_pnl || 0);
+  setVal(`${prefix}-kpi-today`, s.today_pnl || 0);
+  setVal(`${prefix}-kpi-week`, s.week_pnl || 0);
+  setVal(`${prefix}-kpi-month`, s.month_pnl || 0);
+  setVal(`${prefix}-kpi-trades`, `${s.closed_trades || 0} · ${s.win_rate || 0}%`, false);
+  if (prefix === 'g') {
+    const ovToday = document.getElementById('ov-today-pnl');
+    if (ovToday) {
+      const n = Number(s.today_pnl || 0);
+      ovToday.textContent = fmtInr(n);
+      ovToday.className = 'pnl-kpi-val ' + (n >= 0 ? 'pnl-positive' : 'pnl-negative');
+    }
+  }
 }
 
 function setGlobalChartMode(mode) {
@@ -380,9 +990,7 @@ function setGlobalChartMode(mode) {
     const b = document.getElementById(`g-chart-btn-${m}`);
     if (b) b.classList.toggle('active', m === mode);
   });
-  if (globalAnalyticsCache) {
-    renderPnlSvgChart('global-pnl-chart', globalAnalyticsCache[mode] || []);
-  }
+  if (globalAnalyticsCache) renderPnlSvgChart('global-pnl-chart', globalAnalyticsCache[mode] || []);
 }
 
 function setUserChartMode(mode) {
@@ -391,25 +999,25 @@ function setUserChartMode(mode) {
     const b = document.getElementById(`u-chart-btn-${m}`);
     if (b) b.classList.toggle('active', m === mode);
   });
-  if (userAnalyticsCache) {
-    renderPnlSvgChart('user-pnl-chart', userAnalyticsCache[mode] || []);
-  }
+  if (userAnalyticsCache) renderPnlSvgChart('user-pnl-chart', userAnalyticsCache[mode] || []);
 }
 
 window.onload = () => {
   if (adminToken) showDashboard();
 };
 
-// ── Auth ──────────────────────────────────────────────────────
 async function adminLogin() {
-  const u = document.getElementById('admin-username').value.trim();
-  const p = document.getElementById('admin-password').value;
+  const username = document.getElementById('admin-username').value.trim();
+  const password = document.getElementById('admin-password').value;
   document.getElementById('login-msg').textContent = '';
+  if (!username || !password) {
+    document.getElementById('login-msg').textContent = 'Enter username and password';
+    return;
+  }
   try {
     const res = await fetch('/admin/login', {
-      method: 'POST',
-      headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({username: u, password: p})
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({username, password})
     });
     const data = await res.json();
     if (data.status === 'success') {
@@ -428,7 +1036,7 @@ function adminLogout() {
   localStorage.removeItem('admin_token');
   adminToken = null;
   clearInterval(refreshInterval);
-  document.getElementById('login-section').style.display = 'block';
+  document.getElementById('login-section').style.display = 'flex';
   document.getElementById('dashboard-section').style.display = 'none';
   document.getElementById('logout-btn').style.display = 'none';
   document.getElementById('admin-badge').textContent = '';
@@ -437,22 +1045,26 @@ function adminLogout() {
 function showDashboard() {
   document.getElementById('login-section').style.display = 'none';
   document.getElementById('dashboard-section').style.display = 'block';
-  document.getElementById('logout-btn').style.display = 'inline-block';
-  document.getElementById('admin-badge').textContent = adminToken.replace('admin_','') + ' (admin)';
+  document.getElementById('logout-btn').style.display = 'inline-flex';
+  const admName = adminToken.replace('admin_','');
+  document.getElementById('admin-badge').textContent = admName + ' (admin)';
+  const setUserEl = document.getElementById('adm-settings-user');
+  if (setUserEl) setUserEl.textContent = admName || 'Admin';
+  switchAdminTab(currentAdminTab || 'overview');
   fetchUsers();
   refreshInterval = setInterval(fetchUsers, 8000);
 }
 
-// ── Users table ───────────────────────────────────────────────
 async function fetchUsers() {
   const icon = document.getElementById('refresh-icon');
-  icon.className = 'spin'; icon.textContent = '↻';
+  if (icon) { icon.className = 'spin'; icon.textContent = '↻'; }
   try {
     const stratEl = document.getElementById('strategy-filter');
     const stratParam = stratEl && stratEl.value ? `&strategy=${encodeURIComponent(stratEl.value)}` : '';
     const res = await fetch(`/admin/dashboard?admin_token=${adminToken}${stratParam}`);
     const data = await res.json();
     if (data.error === 'Unauthorized') { adminLogout(); return; }
+
     if (data.market_data_health) {
       const renderIdxHealth = (elId, label, h) => {
         const el = document.getElementById(elId);
@@ -467,26 +1079,82 @@ async function fetchUsers() {
       renderIdxHealth('adm-md-nifty', 'NIFTY', data.market_data_health.NIFTY);
       renderIdxHealth('adm-md-bnf', 'BANKNIFTY', data.market_data_health.BANKNIFTY);
     }
+
     if (data.analytics) {
       globalAnalyticsCache = data.analytics;
       applyAnalyticsKpis('g', data.analytics);
       renderPnlSvgChart('global-pnl-chart', data.analytics[globalChartMode] || []);
     }
+
+    const users = data.users || [];
+    const totalClients = users.length;
+    const activeClients = users.filter(u => u.status === 'approved').length;
+    const runningBots = users.filter(u => u.bot_running).length;
+    let totalOpenTrades = 0;
+    const openTradesFeed = [];
+
+    users.forEach(u => {
+      const openList = Array.isArray(u.open_trades) && u.open_trades.length ? u.open_trades : (u.open_trade ? [u.open_trade] : []);
+      totalOpenTrades += openList.length;
+      openList.forEach(ot => openTradesFeed.push({ user: u, ot }));
+    });
+
+    const setTxt = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
+    setTxt('ov-total-clients', totalClients);
+    setTxt('ov-active-clients', activeClients);
+    setTxt('ov-running-bots', runningBots);
+    setTxt('ov-open-trades', totalOpenTrades);
+
+    const openFeedEl = document.getElementById('admin-open-trades-feed');
+    if (openFeedEl) {
+      if (!openTradesFeed.length) {
+        openFeedEl.innerHTML = '<div class="empty-state"><span>📭</span>No active open trades</div>';
+      } else {
+        openFeedEl.innerHTML = openTradesFeed.map(({ user: u, ot }) => {
+          const otMode = String(ot.trading_mode || u.trading_mode || 'BUYER').toUpperCase();
+          const otSide = String(ot.entry_side || (otMode === 'SELLER' ? 'SELL' : 'BUY')).toUpperCase();
+          const idxLtpStr = ot.current_index_ltp != null ? Number(ot.current_index_ltp).toFixed(2) : '—';
+          return `
+            <div class="client-card">
+              <div class="client-card-top">
+                <div>
+                  <div style="font-weight:700;font-size:.94rem">${escHtml(ot.symbol)}</div>
+                  <div style="font-size:.74rem;color:var(--muted)">${escHtml(u.name)} (${escHtml(u.user_id)}) · ${escHtml(ot.strategy_name || '—')}</div>
+                </div>
+                <button class="btn btn-danger btn-sm" onclick="exitClientTrade('${u.user_id}','${escHtml(u.name)}','${escHtml(ot.symbol)}','${escHtml(ot.trade_id)}',${ot.remaining_qty || 0})">🛑 EXIT</button>
+              </div>
+              <div class="client-kv-grid">
+                <div class="client-kv"><div class="k">Mode / Qty</div><div class="v">${escHtml(otMode)} (${escHtml(otSide)}) · ${ot.remaining_qty}</div></div>
+                <div class="client-kv"><div class="k">Opt / Idx Entry</div><div class="v">₹${ot.entry_price ?? '—'} / ${ot.index_entry_price ?? '—'}</div></div>
+                <div class="client-kv"><div class="k">Idx LTP</div><div class="v">${idxLtpStr}</div></div>
+                <div class="client-kv"><div class="k">SL / Target</div><div class="v">${ot.index_sl ?? '—'} / ${ot.index_target ?? '—'}</div></div>
+              </div>
+            </div>`;
+        }).join('');
+      }
+    }
+
     const tbody = document.getElementById('users-table');
-    if (!data.users || !data.users.length) {
-      tbody.innerHTML = '<tr><td colspan="8" class="empty-state"><span>👤</span>No users match this filter</td></tr>';
+    const mobileCards = document.getElementById('users-cards-mobile');
+    if (!users.length) {
+      if (tbody) tbody.innerHTML = '<tr><td colspan="8" class="empty-state"><span>👤</span>No users match this filter</td></tr>';
+      if (mobileCards) mobileCards.innerHTML = '<div class="empty-state"><span>👤</span>No users match this filter</div>';
       return;
     }
-    tbody.innerHTML = data.users.map(u => {
-      const approveBtn  = (u.status === 'pending' || u.status === 'blocked') ? `<button class="btn btn-success" style="padding:5px 10px;font-size:.78rem" onclick="approveUser('${u.user_id}')">${u.status === 'blocked' ? '✅ Unblock' : '✅ Approve'}</button>` : '';
-      const blockBtn    = u.status === 'approved' ? `<button class="btn btn-warn"    style="padding:5px 10px;font-size:.78rem" onclick="disapproveUser('${u.user_id}')">🚫 Block</button>` : '';
+
+    const mobileHtmlList = [];
+    const tableHtmlList = [];
+
+    users.forEach(u => {
+      const approveBtn  = (u.status === 'pending' || u.status === 'blocked') ? `<button class="btn btn-success btn-sm" onclick="approveUser('${u.user_id}')">${u.status === 'blocked' ? '✅ Unblock' : '✅ Approve'}</button>` : '';
+      const blockBtn    = u.status === 'approved' ? `<button class="btn btn-warn btn-sm" onclick="disapproveUser('${u.user_id}')">🚫 Block</button>` : '';
       const botBtn      = u.bot_running
-        ? `<button class="btn btn-danger"  style="padding:5px 10px;font-size:.78rem" onclick="stopBot('${u.user_id}')">⏹ Stop</button>`
-        : (u.status!=='blocked' ? `<button class="btn btn-primary" style="padding:5px 10px;font-size:.78rem" onclick="startBot('${u.user_id}')">▶ Start</button>` : '');
+        ? `<button class="btn btn-danger btn-sm" onclick="stopBot('${u.user_id}')">⏹ Stop</button>`
+        : (u.status!=='blocked' ? `<button class="btn btn-primary btn-sm" onclick="startBot('${u.user_id}')">▶ Start</button>` : '');
       const openList = Array.isArray(u.open_trades) && u.open_trades.length ? u.open_trades : (u.open_trade ? [u.open_trade] : []);
-      const detailBtn   = `<button class="btn btn-ghost" style="padding:5px 10px;font-size:.78rem" onclick="openDetail('${u.user_id}','${escHtml(u.name)}')">🔍 View</button>`;
-      const configBtn   = `<button class="btn btn-ghost" style="padding:5px 10px;font-size:.78rem" onclick="openConfigModal('${u.user_id}','${escHtml(u.name)}')">🔑 Config</button>`;
-      const deleteBtn   = `<button class="btn btn-danger" style="padding:5px 10px;font-size:.78rem" onclick="deleteUser('${u.user_id}','${escHtml(u.name)}')">🗑</button>`;
+      const detailBtn   = `<button class="btn btn-ghost btn-sm" onclick="openDetail('${u.user_id}','${escHtml(u.name)}')">🔍 View</button>`;
+      const configBtn   = `<button class="btn btn-ghost btn-sm" onclick="openConfigModal('${u.user_id}','${escHtml(u.name)}')">🔑 Config</button>`;
+      const deleteBtn   = `<button class="btn btn-danger btn-sm" onclick="deleteUser('${u.user_id}','${escHtml(u.name)}')">🗑</button>`;
       const botStatusStr = u.bot_running ? '🟢 Running' : '⚫ Idle';
       const effStrat = u.strategy || u.active_strategy || u.configured_strategy || '';
       let stratName = '—';
@@ -515,17 +1183,17 @@ async function fetchUsers() {
             <div style="font-size:.78rem;line-height:1.45;${divider}">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
                 <span><strong>${escHtml(ot.symbol)}</strong> ${origBadge} ${otModeBadge} <span class="badge badge-open">${escHtml(ot.status)}</span> (Qty: ${ot.remaining_qty})</span>
-                <button class="btn btn-danger" style="padding:3px 8px;font-size:.72rem" onclick="exitClientTrade('${u.user_id}','${escHtml(u.name)}','${escHtml(ot.symbol)}','${escHtml(ot.trade_id)}',${ot.remaining_qty || 0})">🛑 EXIT</button>
+                <button class="btn btn-danger btn-sm" style="min-height:28px;padding:3px 8px;font-size:.72rem" onclick="exitClientTrade('${u.user_id}','${escHtml(u.name)}','${escHtml(ot.symbol)}','${escHtml(ot.trade_id)}',${ot.remaining_qty || 0})">🛑 EXIT</button>
               </div>
               <span style="color:#94a3b8">Opt Entry: ₹${ot.entry_price ?? '—'} · Idx Entry: ${ot.index_entry_price ?? '—'} · Idx LTP: ${idxLtpStr}</span><br>
               <span style="color:#94a3b8">SL: ${idxSlStr} · Tgt: ${idxTgtStr}</span>
             </div>`;
         }).join('');
       }
-      const brokerStatus = u.broker_configured 
+
+      const brokerStatus = u.broker_configured
         ? `<span class="badge badge-approved">Configured</span>`
         : `<span class="badge badge-blocked">Not Set</span>`;
-        
       const overallPnlVal = Number(u.overall_realized_pnl || 0);
       const overallPnlCls = overallPnlVal >= 0 ? 'pnl-positive' : 'pnl-negative';
       const overallPnlHtml = `<span class="${overallPnlCls}">${fmtInr(overallPnlVal)}</span><br><small style="color:#64748b">${u.closed_trades_count ?? 0} closed</small>`;
@@ -536,7 +1204,7 @@ async function fetchUsers() {
             : (u.option_selection.failure_reason ? `<br><small style="color:#fca5a5">Opt Err: ${escHtml(u.option_selection.failure_reason)}</small>` : ''))
         : '';
 
-      return `<tr>
+      tableHtmlList.push(`<tr>
         <td class="mono">${u.user_id}</td>
         <td>${escHtml(u.name)}<br><small style="color:#64748b">${escHtml(u.phone)}</small></td>
         <td><span class="badge badge-${u.status}">${u.status.toUpperCase()}</span><br>${botStatusStr}</td>
@@ -545,15 +1213,39 @@ async function fetchUsers() {
         <td>${openPosHtml}</td>
         <td>${brokerStatus}</td>
         <td><div class="actions">${approveBtn}${blockBtn}${botBtn}${detailBtn}${configBtn}${deleteBtn}</div></td>
-      </tr>`;
-    }).join('');
+      </tr>`);
+
+      mobileHtmlList.push(`
+        <div class="client-card">
+          <div class="client-card-top">
+            <div>
+              <div style="font-weight:700;font-size:.96rem">${escHtml(u.name)}</div>
+              <div class="mono">${escHtml(u.user_id)} · ${escHtml(u.phone)}</div>
+            </div>
+            <div style="text-align:right">
+              <span class="badge badge-${u.status}">${u.status.toUpperCase()}</span>
+              <div style="font-size:.74rem;margin-top:4px">${botStatusStr}</div>
+            </div>
+          </div>
+          <div class="client-kv-grid">
+            <div class="client-kv"><div class="k">Strategy / Mode</div><div class="v">${escHtml(stratName)} · ${tMode}</div></div>
+            <div class="client-kv"><div class="k">Overall P&amp;L</div><div class="v ${overallPnlCls}">${fmtInr(overallPnlVal)} (${u.closed_trades_count ?? 0})</div></div>
+            <div class="client-kv"><div class="k">Broker</div><div class="v">${u.broker_configured ? 'Configured' : 'Not Set'}</div></div>
+            <div class="client-kv"><div class="k">Open Pos</div><div class="v">${openList.length}</div></div>
+          </div>
+          ${openList.length ? `<div style="margin-bottom:10px">${openPosHtml}</div>` : ''}
+          <div class="actions">${approveBtn}${blockBtn}${botBtn}${detailBtn}${configBtn}${deleteBtn}</div>
+        </div>`);
+    });
+
+    if (tbody) tbody.innerHTML = tableHtmlList.join('');
+    if (mobileCards) mobileCards.innerHTML = mobileHtmlList.join('');
   } catch { showToast('Failed to fetch users', '#ef4444'); }
-  icon.className = ''; icon.textContent = '↻';
+  if (icon) { icon.className = ''; icon.textContent = '↻'; }
 }
 
-// ── User actions ──────────────────────────────────────────────
 async function postAdmin(endpoint, body) {
-  const res  = await fetch(endpoint, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({admin_token: adminToken, ...body})});
+  const res = await fetch(endpoint, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({admin_token: adminToken, ...body})});
   return res.json();
 }
 
@@ -572,8 +1264,8 @@ async function disapproveUser(uid) {
 
 async function deleteUser(uid, name) {
   if (!confirm(`⚠️ PERMANENTLY DELETE "${name}" (${uid})? Cannot be undone.`)) return;
-  const res  = await fetch('/admin/delete-user', {method:'DELETE', headers:{'Content-Type':'application/json'}, body: JSON.stringify({admin_token: adminToken, user_id: uid})});
-  const d    = await res.json();
+  const res = await fetch('/admin/delete-user', {method:'DELETE', headers:{'Content-Type':'application/json'}, body: JSON.stringify({admin_token: adminToken, user_id: uid})});
+  const d = await res.json();
   showToast(d.status || d.error, d.error ? '#ef4444' : '#10b981');
   if (activeDetailUser === uid) closeDetail();
   fetchUsers();
@@ -607,6 +1299,7 @@ async function exitClientTrade(uid, name, symbol, tradeId, qty) {
 
 async function exitAllTrades() {
   if (!confirm('⚠️ EXIT ALL TRADES?\n\nThis will close ALL currently open positions across ALL clients (regardless of strategy filter) using each client\'s broker connection.\n\nClient bots will NOT be stopped or restarted. Continue?')) return;
+  switchAdminTab('trades');
   const box = document.getElementById('exit-all-summary');
   box.style.display = 'block';
   box.innerHTML = '⏳ Executing EXIT ALL TRADES across all clients…';
@@ -622,7 +1315,7 @@ async function exitAllTrades() {
     box.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center">
         <strong>🛑 EXIT ALL TRADES — Execution Summary</strong>
-        <button class="btn btn-ghost" style="padding:2px 8px;font-size:.75rem" onclick="document.getElementById('exit-all-summary').style.display='none'">✕</button>
+        <button class="btn btn-ghost btn-sm" onclick="document.getElementById('exit-all-summary').style.display='none'">✕</button>
       </div>
       <div style="margin-top:6px;color:#cbd5e1">
         Clients with open positions: <strong>${d.total_clients_with_open_positions ?? 0}</strong> ·
@@ -640,7 +1333,6 @@ async function exitAllTrades() {
   }
 }
 
-// ── Detail panel ──────────────────────────────────────────────
 function openDetail(uid, name) {
   activeDetailUser = uid;
   document.getElementById('detail-title').textContent = `👤 ${name}  ·  ${uid}`;
@@ -664,11 +1356,7 @@ async function openConfigModal(uid, name) {
   try {
     const res = await fetch(`/admin/user-config?admin_token=${adminToken}&user_id=${encodeURIComponent(uid)}`);
     const d = await res.json();
-    if (d.error) {
-      showToast(d.error, '#ef4444');
-      closeConfigModal();
-      return;
-    }
+    if (d.error) { showToast(d.error, '#ef4444'); closeConfigModal(); return; }
     document.getElementById('cfg-password').value = d.password || '';
     document.getElementById('cfg-client-id').value = d.client_id || '';
     document.getElementById('cfg-api-key').value = d.api_key || '';
@@ -699,10 +1387,7 @@ async function saveClientConfig() {
   };
   const d = await postAdmin('/admin/user-config/update', payload);
   showToast(d.message || d.error, d.error ? '#ef4444' : '#10b981');
-  if (!d.error) {
-    closeConfigModal();
-    fetchUsers();
-  }
+  if (!d.error) { closeConfigModal(); fetchUsers(); }
 }
 
 function switchTab(tab) {
@@ -711,12 +1396,10 @@ function switchTab(tab) {
   document.getElementById('tab-strategy-btn').classList.toggle('active', tab === 'strategy');
   document.getElementById('tab-broker-btn').classList.toggle('active', tab === 'broker');
   document.getElementById('tab-pnl-btn').classList.toggle('active', tab === 'pnl');
-  
   document.getElementById('tab-errors').classList.toggle('active', tab === 'errors');
   document.getElementById('tab-strategy').classList.toggle('active', tab === 'strategy');
   document.getElementById('tab-broker').classList.toggle('active', tab === 'broker');
   document.getElementById('tab-pnl').classList.toggle('active', tab === 'pnl');
-  
   if (!activeDetailUser) return;
   if (tab === 'errors') loadErrors(activeDetailUser);
   else if (tab === 'strategy') loadStrategyTrades(activeDetailUser);
@@ -744,7 +1427,6 @@ async function loadUserPnlAnalytics(uid) {
   }
 }
 
-// ── Errors tab ────────────────────────────────────────────────
 async function loadErrors(uid) {
   const body = document.getElementById('errors-body');
   body.innerHTML = '<div class="loading">Fetching errors…</div>';
@@ -785,7 +1467,6 @@ function toggleRaw(id) {
   el.previousElementSibling.textContent = show ? 'show raw ▾' : 'hide raw ▴';
 }
 
-// ── Strategy Trades tab ──────────────────────────────────────
 async function loadStrategyTrades(uid) {
   const body = document.getElementById('strategy-body');
   body.innerHTML = '<div class="loading">Fetching strategy signals…</div>';
@@ -833,7 +1514,6 @@ function toggleExecDetails(idx) {
   if (el) el.style.display = (el.style.display === 'none' || !el.style.display) ? 'table-row' : 'none';
 }
 
-// ── Broker Trades tab ────────────────────────────────────────
 async function loadBrokerTrades(uid) {
   const body = document.getElementById('broker-body');
   body.innerHTML = '<div class="loading">Fetching real broker trades…</div>';
@@ -902,7 +1582,7 @@ async function loadBrokerTrades(uid) {
         <td style="font-size:.76rem">${escHtml(idxStr)}<br><small style="color:#94a3b8">RR: ${escHtml(t.risk_reward_ratio || '1:2')}</small></td>
         <td style="font-size:.74rem">In: <code>${escHtml(entryOid)}</code><br>Out: <code>${escHtml(exitOids)}</code></td>
         <td class="${pnlCls}">${pnlStr}<br><small style="color:#94a3b8">R: ₹${rPnl.toFixed(2)} · U: ₹${uPnl.toFixed(2)}</small><br><small style="color:${verColor}">${escHtml(pnlVer)}</small></td>
-        <td><span class="badge badge-${statusUp.toLowerCase()}">${escHtml(statusUp)}</span> <span class="badge" style="border:1px solid ${reconColor};color:${reconColor}">${escHtml(reconSt)}</span><br><small style="color:#94a3b8">Mon: ${escHtml(monSt)} (${escHtml(ltpAge)})</small>${reasonStr}<br><button class="btn" style="padding:2px 6px;font-size:.7rem;margin-top:4px" onclick="toggleExecDetails(${idx})">Details (${entryRecs.length + exitRecs.length})</button></td>
+        <td><span class="badge badge-${statusUp.toLowerCase()}">${escHtml(statusUp)}</span> <span class="badge" style="border:1px solid ${reconColor};color:${reconColor}">${escHtml(reconSt)}</span><br><small style="color:#94a3b8">Mon: ${escHtml(monSt)} (${escHtml(ltpAge)})</small>${reasonStr}<br><button class="btn btn-ghost btn-sm" style="min-height:26px;padding:2px 8px;font-size:.7rem;margin-top:4px" onclick="toggleExecDetails(${idx})">Details (${entryRecs.length + exitRecs.length})</button></td>
       </tr>
       <tr id="exec-detail-${idx}" style="display:none;background:#0f172a"><td colspan="8" style="padding:10px 14px">
         <div style="font-size:.78rem;color:#e2e8f0"><strong>Bot Trade UUID:</strong> <code>${escHtml(botUuid)}</code> · <strong>Entry Order ID:</strong> <code>${escHtml(entryOid)}</code> · <strong>All Exit Order IDs:</strong> <code>${escHtml(exitOids)}</code></div>
@@ -931,7 +1611,6 @@ async function loadBrokerTrades(uid) {
   } catch { body.innerHTML = '<div class="empty-state"><span>🔴</span>Failed to load broker trades</div>'; }
 }
 
-// ── Toast ─────────────────────────────────────────────────────
 let _tt;
 function showToast(msg, color='#3b82f6') {
   const t = document.getElementById('toast');
@@ -939,6 +1618,7 @@ function showToast(msg, color='#3b82f6') {
   t.classList.add('show'); clearTimeout(_tt);
   _tt = setTimeout(() => t.classList.remove('show'), 3500);
 }
+
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js').catch(() => {});
