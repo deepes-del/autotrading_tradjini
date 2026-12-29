@@ -806,8 +806,8 @@ def _poll_active_index_ltp_once() -> None:
         live_ltp = _fetch_index_ltp_broker(index_name)
         poll_ts = time.time()
         should_check_s2 = False
-        with market_cache_lock:
-            if live_ltp is not None and float(live_ltp) > 0:
+        if live_ltp is not None and float(live_ltp) > 0:
+            with market_cache_lock:
                 prev_fails = int(MARKET_DATA_HEALTH[index_name].get("consecutive_failures") or 0)
                 prev_status = str(MARKET_DATA_HEALTH[index_name].get("freshness_status") or "UNAVAILABLE")
                 MARKET_LTP_CACHE[index_name] = float(live_ltp)
@@ -825,29 +825,10 @@ def _poll_active_index_ltp_once() -> None:
                     )
                 should_check_s2 = SHARED_SETUPS.get(index_name, {}).get("strategy_two") is not None
 
-                # Immediate intrabar breakout evaluation for Strategy Three
-                s3_state = STRATEGY_THREE_STATE.get(index_name)
-                if s3_state and s3_state.get("active_setup") is not None:
-                    ist_now = datetime.datetime.now(pytz.timezone("Asia/Kolkata"))
-                    s3_sig = strategy_three.check_next_candle_breakout(
-                        index_name,
-                        s3_state,
-                        float(live_ltp),
-                        now_ist=ist_now,
-                        log_fn=lambda msg: broadcast_strategy_three_log(f"[{index_name}] {msg}"),
-                    )
-                    if s3_sig is not None:
-                        data_fresh, fresh_reason = is_market_data_fresh(index_name)
-                        if data_fresh:
-                            SHARED_SIGNALS[index_name]["strategy_three"] = s3_sig
-                        else:
-                            broadcast_strategy_three_log(
-                                f"⚠️ [{index_name}] Skipped Strategy Three intrabar breakout — stale data ({fresh_reason})"
-                            )
-                        SHARED_SETUPS[index_name]["strategy_three"] = None
-                    elif s3_state.get("active_setup") is None:
-                        SHARED_SETUPS[index_name]["strategy_three"] = None
-            else:
+            # Atomic intrabar breakout evaluation for Strategy Three (logs flushed outside lock)
+            evaluate_strategy_three_intrabar(index_name, float(live_ltp))
+        else:
+            with market_cache_lock:
                 MARKET_DATA_HEALTH[index_name]["consecutive_failures"] += 1
                 if not MARKET_DATA_HEALTH[index_name].get("last_error"):
                     MARKET_DATA_HEALTH[index_name]["last_error"] = "Tradejini index LTP unavailable"
@@ -1168,6 +1149,7 @@ def _market_data_engine_loop():
                     pass
 
                 if is_s3_active or STRATEGY_THREE_STATE[index_name].get("active_setup") is not None:
+                    s3_logs_5s: list[str] = []
                     try:
                         ist_now = datetime.datetime.now(pytz.timezone("Asia/Kolkata"))
                         with market_cache_lock:
@@ -1177,26 +1159,43 @@ def _market_data_engine_loop():
                                 s3_state,
                                 df,
                                 now_ist=ist_now,
-                                log_fn=lambda msg: broadcast_strategy_three_log(f"[{index_name}] {msg}"),
+                                log_fn=s3_logs_5s.append,
                             )
                             SHARED_SETUPS[index_name]["strategy_three"] = s3_state.get("active_setup")
+                            cur_s3_dir = s3_state.get("direction", 0)
+                            cur_s3_epoch = int(s3_state.get("direction_epoch", 0))
+                            sig_invalidated = bool(s3_state.pop("signal_invalidated", False))
+                            existing_s3_sig = SHARED_SIGNALS[index_name].get("strategy_three")
+                            if existing_s3_sig is not None:
+                                sig_dir_str = str(existing_s3_sig.get("direction") or "").upper()
+                                expected_dir_str = "CE" if cur_s3_dir == 1 else ("PE" if cur_s3_dir == -1 else None)
+                                sig_epoch = existing_s3_sig.get("direction_epoch")
+                                if (
+                                    sig_invalidated
+                                    or expected_dir_str is None
+                                    or sig_dir_str != expected_dir_str
+                                    or (sig_epoch is not None and int(sig_epoch) != cur_s3_epoch)
+                                ):
+                                    SHARED_SIGNALS[index_name]["strategy_three"] = None
 
                             s3_sig = strategy_three.check_next_candle_breakout(
                                 index_name,
                                 s3_state,
                                 live_ltp,
                                 now_ist=ist_now,
-                                log_fn=lambda msg: broadcast_strategy_three_log(f"[{index_name}] {msg}"),
+                                log_fn=s3_logs_5s.append,
                             )
                             if s3_sig is not None:
                                 data_fresh, fresh_reason = is_market_data_fresh(index_name)
                                 if not data_fresh:
-                                    broadcast_strategy_three_log(f"⚠️ [{index_name}] Skipped Strategy Three entry — stale market data ({fresh_reason})")
+                                    s3_logs_5s.append(f"⚠️ Skipped Strategy Three entry — stale market data ({fresh_reason})")
                                 else:
                                     SHARED_SIGNALS[index_name]["strategy_three"] = s3_sig
                                 SHARED_SETUPS[index_name]["strategy_three"] = None
                     except Exception as ex:
                         logging.error(f"[STRATEGY THREE ERROR] Exception: {ex}", exc_info=True)
+                    for _s3m in s3_logs_5s:
+                        broadcast_strategy_three_log(f"[{index_name}] {_s3m}")
 
         except Exception as err:
             logging.exception(f"[MARKET ENGINE ERROR] Error in loop: {err}")
@@ -1792,6 +1791,48 @@ def get_option_token_symbol(index_name: str, atm_strike: int, opt_type: str) -> 
     if entry:
         return entry["token"], entry["symbol"]
     return None, None
+
+
+def evaluate_strategy_three_intrabar(
+    index_name: str,
+    live_ltp: float,
+    ist_now: datetime.datetime | None = None,
+) -> dict | None:
+    """
+    Atomically evaluate Strategy 3 intrabar breakout under `market_cache_lock`,
+    publish/clear shared signals & setups, and flush logs after releasing the lock.
+    """
+    idx = (index_name or "NIFTY").upper()
+    now_dt = ist_now or datetime.datetime.now(pytz.timezone("Asia/Kolkata"))
+    buffered_logs: list[str] = []
+    published_sig = None
+
+    with market_cache_lock:
+        s3_state = STRATEGY_THREE_STATE.get(idx)
+        if s3_state and s3_state.get("active_setup") is not None:
+            s3_sig = strategy_three.check_next_candle_breakout(
+                idx,
+                s3_state,
+                float(live_ltp),
+                now_ist=now_dt,
+                log_fn=buffered_logs.append,
+            )
+            if s3_sig is not None:
+                data_fresh, fresh_reason = is_market_data_fresh(idx)
+                if data_fresh:
+                    SHARED_SIGNALS[idx]["strategy_three"] = s3_sig
+                    published_sig = s3_sig
+                else:
+                    buffered_logs.append(
+                        f"⚠️ Skipped Strategy Three intrabar breakout — stale data ({fresh_reason})"
+                    )
+                SHARED_SETUPS[idx]["strategy_three"] = None
+            elif s3_state.get("active_setup") is None:
+                SHARED_SETUPS[idx]["strategy_three"] = None
+
+    for msg in buffered_logs:
+        broadcast_strategy_three_log(f"[{idx}] {msg}")
+    return published_sig
 
 
 def broadcast_strategy_three_log(message: str) -> None:

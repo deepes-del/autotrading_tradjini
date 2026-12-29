@@ -26,9 +26,14 @@ Execution & Risk Overrides:
       * Global max SL validation: risk <= 20.0 points.
   - Target: Index RR (1:1, 1:2, 1:3) using Entry Index Price and Final SL.
 """
+from __future__ import annotations
+
 import datetime
 import logging
-import pandas as pd
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 MINTICK = 0.05
 STRATEGY_THREE_SL_BUFFER = 1.0
@@ -224,10 +229,18 @@ def make_empty_state() -> dict:
         "first_low": None,
         "first_close": None,
         "first_ts": None,
-        "direction": 0,           # 1 = CALL (Bullish), -1 = PUT (Bearish), 0 = None
+        "opening_high": None,
+        "opening_low": None,
+        "direction": 0,           # 1 = CALL (Bullish), -1 = PUT (Bearish), 0 = NEUTRAL
+        "direction_label": "NEUTRAL",
+        "direction_epoch": 0,
+        "signal_invalidated": False,
         "direction_bar_ts": None,
+        "last_direction_ts": None,
+        "last_logged_direction": None,
         "last_evaluated_ts": None,
         "last_pattern_ts": None,
+        "last_published_pattern_ts": None,
         "active_setup": None,     # dict when waiting for next-candle breakout
     }
 
@@ -308,32 +321,74 @@ def process_completed_candles(
                 state["first_low"] = c["low"]
                 state["first_close"] = c["close"]
                 state["first_ts"] = c["ts"]
+                state["opening_high"] = c["high"]
+                state["opening_low"] = c["low"]
                 log_cb(
-                    f"9:15 reference candle captured ({c['ts'].strftime('%H:%M')}): "
-                    f"High={c['high']:.2f}, Low={c['low']:.2f}, Open={c['open']:.2f}, Close={c['close']:.2f}"
+                    f"[STRATEGY 3] Opening Range\n"
+                    f"High: {c['high']:.2f}\n"
+                    f"Low: {c['low']:.2f}"
                 )
                 break
 
-    # 2. Confirm 10:00 AM direction once 10:00 candle has closed
-    if state["first_high"] is not None and state["direction_bar_ts"] is None:
+    # 2. Continuously evaluate market direction starting from 10:00 AM IST using completed 5m candle CLOSE
+    if state["first_high"] is not None and state["first_low"] is not None:
+        opening_high = float(state["first_high"])
+        opening_low = float(state["first_low"])
+        last_dir_ts = state.get("last_direction_ts")
         for c in today_rows:
-            if c["ts"].hour == 10 and c["ts"].minute == 0:
-                if c["low"] > state["first_high"]:
-                    state["direction"] = 1
-                    dir_label = "BULLISH (CALL)"
-                elif c["high"] < state["first_low"]:
-                    state["direction"] = -1
-                    dir_label = "BEARISH (PUT)"
+            if (c["ts"].hour, c["ts"].minute) < (10, 0):
+                continue
+            if last_dir_ts is not None and c["ts"] <= last_dir_ts:
+                continue
+
+            close_val = float(c["close"])
+            if close_val > opening_high:
+                new_dir = 1
+                new_label = "BULLISH"
+            elif close_val < opening_low:
+                new_dir = -1
+                new_label = "BEARISH"
+            else:
+                new_dir = 0
+                new_label = "NEUTRAL"
+
+            prev_dir = state.get("direction", 0)
+            state["direction"] = new_dir
+            state["direction_label"] = new_label
+            state["direction_bar_ts"] = c["ts"]
+            state["last_direction_ts"] = c["ts"]
+            last_dir_ts = c["ts"]
+
+            if new_dir != prev_dir:
+                state["direction_epoch"] = int(state.get("direction_epoch", 0)) + 1
+                state["signal_invalidated"] = True
+                if state.get("active_setup") is not None:
+                    old_setup = state["active_setup"]
+                    old_setup["invalidated"] = True
+                    state["active_setup"] = None
+                    log_cb(
+                        f"[STRATEGY 3] Pending setup invalidated ({old_setup['pattern_name']}) — "
+                        f"direction changed to {new_label}."
+                    )
+
+            if state.get("last_logged_direction") != new_dir:
+                state["last_logged_direction"] = new_dir
+                if new_dir == 1:
+                    log_cb(
+                        "[STRATEGY 3] Direction Confirmed: BULLISH\n"
+                        "Reason: Completed 5m candle closed above opening high."
+                    )
+                elif new_dir == -1:
+                    log_cb(
+                        "[STRATEGY 3] Direction Confirmed: BEARISH\n"
+                        "Reason: Completed 5m candle closed below opening low."
+                    )
                 else:
-                    state["direction"] = 0
-                    dir_label = "NEUTRAL (NO DIRECTION)"
-                state["direction_bar_ts"] = c["ts"]
-                log_cb(
-                    f"10:00 direction confirmation ({c['ts'].strftime('%H:%M')}): "
-                    f"10AM Low={c['low']:.2f}, High={c['high']:.2f} vs 9:15 High={state['first_high']:.2f}, "
-                    f"Low={state['first_low']:.2f} -> {dir_label}"
-                )
-                break
+                    log_cb(
+                        "[STRATEGY 3] NEUTRAL\n"
+                        "Reason: Completed 5m candle closed inside opening range.\n"
+                        "New Strategy 3 entries disabled."
+                    )
 
     # 3. Expire active setup if the immediately following 5m candle has already closed
     setup = state.get("active_setup")
@@ -354,12 +409,12 @@ def process_completed_candles(
                 )
                 state["active_setup"] = None
 
-    # 4. Only detect patterns AFTER 10:00 AM confirmation and direction != 0
-    if state["direction"] == 0 or state["direction_bar_ts"] is None:
+    # 4. Only detect patterns AFTER 10:00 AM direction evaluation
+    if state["first_high"] is None or state["direction_bar_ts"] is None:
         state["last_evaluated_ts"] = latest_ts
         return
 
-    if latest_ts <= state["direction_bar_ts"]:
+    if (latest_ts.hour, latest_ts.minute) < (10, 0):
         state["last_evaluated_ts"] = latest_ts
         return
 
@@ -377,7 +432,24 @@ def process_completed_candles(
 
     curr_c = today_rows[-1]
     prev_c = today_rows[-2]
-    matched = detect_patterns(curr_c, prev_c, state["direction"])
+    curr_dir = state.get("direction", 0)
+
+    if curr_dir == 0:
+        if detect_patterns(curr_c, prev_c, 1) or detect_patterns(curr_c, prev_c, -1):
+            log_cb(
+                "[STRATEGY 3] Setup Ignored\n"
+                "Reason: Pattern direction does not match confirmed market direction."
+            )
+        return
+
+    opp_dir = -1 if curr_dir == 1 else 1
+    if detect_patterns(curr_c, prev_c, opp_dir):
+        log_cb(
+            "[STRATEGY 3] Setup Ignored\n"
+            "Reason: Pattern direction does not match confirmed market direction."
+        )
+
+    matched = detect_patterns(curr_c, prev_c, curr_dir)
     if not matched:
         return
 
@@ -390,8 +462,12 @@ def process_completed_candles(
     state["last_pattern_ts"] = latest_ts
     state["active_setup"] = {
         "index_name": index_name,
+        "trade_date": state.get("trade_date"),
         "signal_direction": sig_dir,
         "direction": state["direction"],
+        "direction_epoch": int(state.get("direction_epoch", 0)),
+        "invalidated": False,
+        "published": False,
         "pattern_name": ", ".join(matched),
         "pattern_ts": latest_ts,
         "pattern_open": curr_c["open"],
@@ -428,8 +504,23 @@ def check_next_candle_breakout(
     if setup is None or live_ltp is None:
         return None
 
+    pat_ts = setup.get("pattern_ts")
+    trade_date = state.get("trade_date")
+    if (
+        state.get("direction", 0) not in (1, -1)
+        or setup.get("direction") != state.get("direction")
+        or setup.get("invalidated")
+        or setup.get("published")
+        or setup.get("direction_epoch") != state.get("direction_epoch", 0)
+        or pat_ts is None
+        or (trade_date is not None and (setup.get("trade_date") != trade_date or pat_ts.date() != trade_date))
+        or (now_ist is not None and pat_ts.date() != now_ist.date())
+        or state.get("last_published_pattern_ts") == pat_ts
+    ):
+        state["active_setup"] = None
+        return None
+
     log_cb = log_fn or (lambda msg: logging.info(f"[STRATEGY THREE][{index_name}] {msg}"))
-    pat_ts = setup["pattern_ts"]
 
     if now_ist is not None:
         pat_naive = pat_ts.replace(tzinfo=None)
@@ -452,6 +543,8 @@ def check_next_candle_breakout(
     if not triggered:
         return None
 
+    setup["published"] = True
+    state["last_published_pattern_ts"] = pat_ts
     state["active_setup"] = None
     log_cb(
         f"Next-candle breakout triggered ({sig_dir})! LTP={ltp:.2f} "
@@ -464,6 +557,8 @@ def check_next_candle_breakout(
         "strategy_name": "strategy_three",
         "direction": sig_dir,
         "signal_type": sig_dir,
+        "direction_epoch": int(state.get("direction_epoch", 0)),
+        "trade_date": str(trade_date or ""),
         "entry_price": ltp,
         "pattern_name": setup["pattern_name"],
         "pattern_ts": pat_ts,
