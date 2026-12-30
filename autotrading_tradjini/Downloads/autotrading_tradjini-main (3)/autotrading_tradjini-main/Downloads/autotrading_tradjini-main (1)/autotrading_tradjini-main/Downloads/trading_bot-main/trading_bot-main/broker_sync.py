@@ -20,11 +20,26 @@ import order_manager
 import session_manager
 
 SYNC_INTERVAL_SECONDS = 300.0
+PENDING_SYNC_INTERVAL_SECONDS = 3.0
 
 _sync_engine_started = False
 _sync_engine_lock = threading.Lock()
+_sync_stop_event = threading.Event()
+_startup_recovery_ready = False
+_startup_recovery_lock = threading.Lock()
 _user_sync_locks: dict[str, threading.Lock] = {}
 _user_sync_locks_guard = threading.Lock()
+
+
+def is_startup_recovery_ready() -> bool:
+    with _startup_recovery_lock:
+        return bool(_startup_recovery_ready)
+
+
+def set_startup_recovery_ready(ready: bool) -> None:
+    global _startup_recovery_ready
+    with _startup_recovery_lock:
+        _startup_recovery_ready = bool(ready)
 
 # In-memory telemetry & hints (not sole source of truth — Supabase + Broker are)
 USER_SYNC_STATUS: dict[str, dict] = {}
@@ -988,11 +1003,14 @@ def reconcile_user_trades(user_id: str) -> dict:
             _set_user_sync_status(user_id, False, err)
             return {"ok": False, "error": err, "updated": []}
 
+        import pending_orders
+        pending_row = pending_orders.get_unresolved_pending_order(user_id)
+
         # Check broker session via centralized session_manager
         session = session_manager.get_user_session(user_id)
         if not session:
-            # Try auto-login only if user is approved and has open trades
-            if open_trades:
+            # Try auto-login if user is approved and has OPEN broker_trades OR unresolved pending orders
+            if open_trades or pending_row is not None:
                 if not session_manager.attempt_broker_auto_login(user_id):
                     err = "No active broker session"
                     _set_user_sync_status(user_id, False, err)
@@ -1000,6 +1018,14 @@ def reconcile_user_trades(user_id: str) -> dict:
             else:
                 _set_user_sync_status(user_id, False, "Broker disconnected")
                 return {"ok": False, "error": "Broker disconnected", "updated": []}
+
+        # Reconcile any unresolved pending entry orders first so late fills are captured
+        # and terminal cancellations/rejections release client entry protection.
+        if pending_row is not None:
+            try:
+                pending_orders.reconcile_pending_order(pending_row)
+            except Exception as pend_exc:
+                logging.warning(f"[BROKER SYNC] Pending order reconcile warning for {user_id}: {pend_exc}")
 
         pos_res = order_manager.get_broker_positions(user_id)
         if not pos_res["ok"]:
@@ -1063,32 +1089,92 @@ def _get_users_needing_sync() -> list[str]:
     except Exception:
         pass
 
+    try:
+        import pending_orders
+        for p_row in pending_orders.get_all_unresolved_pending_orders():
+            if p_row.get("user_id"):
+                user_ids.add(p_row["user_id"])
+    except Exception:
+        pass
+
     return sorted(uid for uid in user_ids if session_manager.is_account_approved(uid))
+
+
+def reconcile_pending_orders_once() -> int:
+    """
+    Reconcile all unresolved `broker_pending_orders` across approved users.
+    Returns count of unresolved orders inspected.
+    """
+    import pending_orders
+    rows = pending_orders.get_all_unresolved_pending_orders()
+    count = 0
+    for row in rows:
+        uid = row.get("user_id")
+        if not uid or not session_manager.is_account_approved(uid):
+            continue
+        count += 1
+        user_lock = _get_user_sync_lock(uid)
+        if not user_lock.acquire(blocking=False):
+            continue
+        try:
+            if not session_manager.get_user_session(uid):
+                session_manager.attempt_broker_auto_login(uid)
+            if session_manager.get_user_session(uid):
+                pending_orders.reconcile_pending_order(row)
+        except Exception as exc:
+            logging.warning(f"[PENDING SYNC] Error reconciling {uid}: {exc}")
+        finally:
+            user_lock.release()
+    return count
+
+
+def _pending_order_sync_loop() -> None:
+    logging.info(f"[PENDING SYNC] Fast pending-order reconciliation loop started ({PENDING_SYNC_INTERVAL_SECONDS:.1f}s).")
+    while not _sync_stop_event.is_set():
+        t0 = time.monotonic()
+        try:
+            reconcile_pending_orders_once()
+        except Exception as exc:
+            logging.error(f"[PENDING SYNC] Loop error: {exc}")
+        elapsed = time.monotonic() - t0
+        wait_s = max(0.2, PENDING_SYNC_INTERVAL_SECONDS - elapsed)
+        _sync_stop_event.wait(wait_s)
 
 
 def _broker_sync_loop() -> None:
     logging.info("[BROKER SYNC] Independent Real-Time Broker Synchronization loop started.")
-    while True:
+    while not _sync_stop_event.is_set():
+        t0 = time.monotonic()
         try:
             users = _get_users_needing_sync()
             for uid in users:
+                if _sync_stop_event.is_set():
+                    break
                 try:
                     reconcile_user_trades(uid)
                 except Exception as exc:
                     logging.error(f"[BROKER SYNC] Unhandled error syncing user {uid}: {exc}")
         except Exception as exc:
             logging.error(f"[BROKER SYNC] Loop error: {exc}")
-        time.sleep(SYNC_INTERVAL_SECONDS)
+        elapsed = time.monotonic() - t0
+        _sync_stop_event.wait(max(1.0, SYNC_INTERVAL_SECONDS - elapsed))
+
+
+def stop_broker_sync_engine() -> None:
+    _sync_stop_event.set()
 
 
 def start_broker_sync_engine() -> None:
     global _sync_engine_started
     with _sync_engine_lock:
         if not _sync_engine_started:
+            _sync_stop_event.clear()
             t = threading.Thread(target=_broker_sync_loop, daemon=True, name="broker-sync-engine")
             t.start()
+            t_pend = threading.Thread(target=_pending_order_sync_loop, daemon=True, name="pending-order-sync")
+            t_pend.start()
             _sync_engine_started = True
-            logging.info("[BROKER SYNC] Started broker synchronization background engine.")
+            logging.info("[BROKER SYNC] Started broker synchronization & fast pending-order reconciliation engines.")
 
 
 def build_active_trade_from_db_row(user_id: str, trade: dict) -> dict:
@@ -1391,6 +1477,7 @@ def recover_state_on_startup() -> dict:
     """
     import main
     logging.info("[RECOVERY] Starting server restart recovery and broker reconciliation...")
+    set_startup_recovery_ready(False)
     recovered_users = []
     closed_on_recovery = []
 
@@ -1399,11 +1486,6 @@ def recover_state_on_startup() -> dict:
             lambda: supabase.table("users").select("*").eq("bot_running", True).execute()
         )
         bot_running_users = {u["user_id"]: u for u in (users_res.data or [])}
-    except Exception as exc:
-        logging.error(f"[RECOVERY] Failed querying users: {exc}")
-        bot_running_users = {}
-
-    try:
         open_res = supabase_retry(
             lambda: supabase.table("broker_trades").select("*").eq("status", "OPEN").execute()
         )
@@ -1412,11 +1494,15 @@ def recover_state_on_startup() -> dict:
             uid = row.get("user_id")
             if uid:
                 open_trades_by_user.setdefault(uid, []).append(row)
+        import pending_orders
+        unresolved_rows = pending_orders.get_all_unresolved_pending_orders(raise_on_db_error=True)
+        pending_users = {r.get("user_id") for r in unresolved_rows if r.get("user_id")}
     except Exception as exc:
-        logging.error(f"[RECOVERY] Failed querying open broker_trades: {exc}")
-        open_trades_by_user = {}
+        logging.error(f"[RECOVERY] Supabase unavailable during startup recovery — keeping trading disabled: {exc}")
+        set_startup_recovery_ready(False)
+        return {"ready": False, "error": str(exc), "recovered_users": [], "closed_on_recovery": []}
 
-    candidate_users = sorted(set(bot_running_users.keys()) | set(open_trades_by_user.keys()))
+    candidate_users = sorted(set(bot_running_users.keys()) | set(open_trades_by_user.keys()) | pending_users)
 
     for uid in candidate_users:
         try:
@@ -1496,7 +1582,8 @@ def recover_state_on_startup() -> dict:
         except Exception as exc:
             logging.error(f"[RECOVERY] Error recovering user {uid}: {exc}", exc_info=True)
 
-    return {"recovered_users": recovered_users, "closed_on_recovery": closed_on_recovery}
+    set_startup_recovery_ready(True)
+    return {"ready": True, "recovered_users": recovered_users, "closed_on_recovery": closed_on_recovery}
 
 
 def build_pnl_analytics(rows: list[dict]) -> dict:

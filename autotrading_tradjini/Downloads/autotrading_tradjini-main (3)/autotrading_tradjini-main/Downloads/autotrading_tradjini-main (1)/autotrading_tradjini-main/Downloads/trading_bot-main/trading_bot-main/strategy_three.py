@@ -31,6 +31,7 @@ from __future__ import annotations
 import datetime
 import logging
 from typing import TYPE_CHECKING
+import config
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -323,8 +324,17 @@ def process_completed_candles(
                 state["first_ts"] = c["ts"]
                 state["opening_high"] = c["high"]
                 state["opening_low"] = c["low"]
+                c_win = config.format_candle_window_ist(c["ts"], 5)
                 log_cb(
-                    f"[STRATEGY 3] Opening Range\n"
+                    f"[STRATEGY 3] CANDLE DATA\n"
+                    f"Index: {index_name}\n"
+                    f"Candle Time: {c_win}\n"
+                    f"Timeframe: 5 Minutes\n"
+                    f"Status: COMPLETED\n"
+                    f"Open: {c['open']:.2f} | High: {c['high']:.2f} | Low: {c['low']:.2f} | Close: {c['close']:.2f}"
+                )
+                log_cb(
+                    f"[STRATEGY 3] Opening Range ({c_win})\n"
                     f"High: {c['high']:.2f}\n"
                     f"Low: {c['low']:.2f}"
                 )
@@ -433,20 +443,36 @@ def process_completed_candles(
     curr_c = today_rows[-1]
     prev_c = today_rows[-2]
     curr_dir = state.get("direction", 0)
+    curr_win = config.format_candle_window_ist(latest_ts, 5)
+    conf_dir_label = state.get("direction_label") or ("BULLISH" if curr_dir == 1 else ("BEARISH" if curr_dir == -1 else "NEUTRAL"))
 
     if curr_dir == 0:
-        if detect_patterns(curr_c, prev_c, 1) or detect_patterns(curr_c, prev_c, -1):
+        bull_pats = detect_patterns(curr_c, prev_c, 1)
+        bear_pats = detect_patterns(curr_c, prev_c, -1)
+        if bull_pats or bear_pats:
+            rej_pats = ", ".join(bull_pats or bear_pats)
+            rej_dir = "BULLISH" if bull_pats else "BEARISH"
             log_cb(
-                "[STRATEGY 3] Setup Ignored\n"
-                "Reason: Pattern direction does not match confirmed market direction."
+                f"[STRATEGY 3] SETUP REJECTED\n"
+                f"Candle Time: {curr_win}\n"
+                f"Pattern: {rej_pats}\n"
+                f"Pattern Direction: {rej_dir}\n"
+                f"Confirmed Market Direction: {conf_dir_label}\n"
+                f"Reason: Pattern direction does not match confirmed market direction."
             )
         return
 
     opp_dir = -1 if curr_dir == 1 else 1
-    if detect_patterns(curr_c, prev_c, opp_dir):
+    opp_pats = detect_patterns(curr_c, prev_c, opp_dir)
+    if opp_pats:
+        opp_label = "BULLISH" if opp_dir == 1 else "BEARISH"
         log_cb(
-            "[STRATEGY 3] Setup Ignored\n"
-            "Reason: Pattern direction does not match confirmed market direction."
+            f"[STRATEGY 3] SETUP REJECTED\n"
+            f"Candle Time: {curr_win}\n"
+            f"Pattern: {', '.join(opp_pats)}\n"
+            f"Pattern Direction: {opp_label}\n"
+            f"Confirmed Market Direction: {conf_dir_label}\n"
+            f"Reason: Pattern direction does not match confirmed market direction."
         )
 
     matched = detect_patterns(curr_c, prev_c, curr_dir)
@@ -482,8 +508,12 @@ def process_completed_candles(
         "expires_at_ts": latest_ts + datetime.timedelta(minutes=10),
     }
     log_cb(
-        f"Pattern detected: {state['active_setup']['pattern_name']} ({sig_dir}) @ {latest_ts.strftime('%H:%M')} | "
-        f"High={curr_c['high']:.2f}, Low={curr_c['low']:.2f}, SL={sl_level:.2f} | "
+        f"[STRATEGY 3] PATTERN DETECTED\n"
+        f"Candle Time: {curr_win}\n"
+        f"Pattern: {state['active_setup']['pattern_name']}\n"
+        f"Pattern Direction: {conf_dir_label}\n"
+        f"Confirmed Market Direction: {conf_dir_label}\n"
+        f"Result: ACCEPTED | High={curr_c['high']:.2f}, Low={curr_c['low']:.2f}, SL={sl_level:.2f} | "
         f"Monitoring next-candle breakout {'above' if sig_dir == 'CE' else 'below'} {trigger_level:.2f}"
     )
 

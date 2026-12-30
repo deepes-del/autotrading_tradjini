@@ -50,11 +50,13 @@ def safe_log(message: str) -> str:
     return message
 
 
-def add_log(user_id: str, message: str) -> None:
+def add_log(user_id: str, message: str, event_dt=None) -> None:
     if not user_id:
         return
     # Sanitise before storing — never persist sensitive data in user_logs
     message = safe_log(message)
+    if message != "[SENSITIVE DATA HIDDEN]":
+        message = config.ensure_ist_timestamp(message, event_dt=event_dt)
     if user_id not in user_logs:
         user_logs[user_id] = []
     if len(user_logs[user_id]) > 200:
@@ -159,15 +161,44 @@ def store_broker_trade(
         # Idempotency check
         existing = supabase_retry(
             lambda: supabase.table("broker_trades")
-            .select("id")
+            .select("id, executed_entry_qty, entry_filled_qty, executed_exit_qty, exit_filled_qty, broker_trade_ids")
             .eq("user_id", user_id)
             .eq("broker_order_id", str(broker_order_id))
             .limit(1)
             .execute()
         )
         if existing and existing.data:
-            logging.info(f"[BROKER TRADE IDEMPOTENT] Already stored order={broker_order_id} for user={user_id}")
-            return existing.data[0]["id"]
+            ex_row = existing.data[0]
+            ex_id = ex_row["id"]
+            prev_entry_q = int(ex_row.get("entry_filled_qty") or ex_row.get("executed_entry_qty") or 0)
+            new_entry_q = int(executed_entry_qty if executed_entry_qty is not None else qty)
+            if new_entry_q > prev_entry_q:
+                prev_exit_q = int(ex_row.get("exit_filled_qty") or ex_row.get("executed_exit_qty") or 0)
+                new_rem_q = max(0, new_entry_q - prev_exit_q)
+                merged_tids = list(ex_row.get("broker_trade_ids") or [])
+                for tid in (broker_trade_ids or []):
+                    if str(tid) not in merged_tids:
+                        merged_tids.append(str(tid))
+                upd_payload = {
+                    "executed_entry_qty": new_entry_q,
+                    "entry_filled_qty": new_entry_q,
+                    "remaining_qty": new_rem_q,
+                    "remaining_bot_qty": new_rem_q,
+                    "executed_price": round(float(executed_price), 2),
+                    "broker_trade_ids": merged_tids,
+                    "last_synced_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                }
+                if broker_trade_id:
+                    upd_payload["broker_trade_id"] = broker_trade_id
+                safe_write_row(
+                    "broker_trades",
+                    lambda p: supabase.table("broker_trades").update(p).eq("id", ex_id).execute(),
+                    upd_payload,
+                )
+                logging.info(f"[BROKER TRADE CUMULATIVE UPDATE] order={broker_order_id} user={user_id} {prev_entry_q}->{new_entry_q}")
+            else:
+                logging.info(f"[BROKER TRADE IDEMPOTENT] Already stored order={broker_order_id} for user={user_id}")
+            return ex_id
 
         mode_norm = normalize_trading_mode(trading_mode)
         entry_side_norm = str(side).upper()
@@ -591,8 +622,23 @@ def acquire_client_entry_permission(
                 _inflight_entry_users.discard(user_id)
             return False, f"Max daily trades ({config.MAX_TRADES_PER_DAY}) reached"
 
-        from supabase_client import supabase, supabase_retry
         import broker_sync
+        if not broker_sync.is_startup_recovery_ready():
+            with _entry_perm_lock:
+                _inflight_entry_users.discard(user_id)
+            return False, "Startup recovery is still in progress or database is unavailable. New entries are temporarily blocked."
+
+        import pending_orders
+        pending_row = pending_orders.get_unresolved_pending_order(user_id, raise_on_db_error=True)
+        if pending_row is not None:
+            with _entry_perm_lock:
+                _inflight_entry_users.discard(user_id)
+            return (
+                False,
+                f"Previous order is still being verified with the broker ({pending_row.get('order_status')}, order_id={pending_row.get('order_id') or 'pending'}). New entries are temporarily blocked for your account.",
+            )
+
+        from supabase_client import supabase, supabase_retry
         open_res = supabase_retry(
             lambda: supabase.table("broker_trades")
             .select("id, strategy_name, status, remaining_bot_qty, remaining_qty, entry_filled_qty, executed_entry_qty, qty")
@@ -784,24 +830,31 @@ def calculate_option_sl_target(
     return opt_sl_price, opt_target_price, opt_sl_pts, opt_tgt_pts
 
 
-def _has_open_position_at_broker(user_id: str, opt_tok: str, opt_sym: str) -> tuple[bool, str | None]:
+def _has_open_position_at_broker(
+    user_id: str,
+    opt_tok: str,
+    opt_sym: str,
+    pre_pos_res: dict | None = None,
+    skip_db_check: bool = False,
+) -> tuple[bool, str | None]:
     """Check Supabase and broker positions to prevent duplicate open positions."""
-    try:
-        from supabase_client import supabase, supabase_retry
-        db_open = supabase_retry(
-            lambda: supabase.table("broker_trades")
-            .select("id, symbol")
-            .eq("user_id", user_id)
-            .eq("status", "OPEN")
-            .limit(1)
-            .execute()
-        )
-        if db_open and db_open.data:
-            return True, f"Existing OPEN trade in database ({db_open.data[0].get('symbol')})"
-    except Exception as exc:
-        logging.warning(f"[PRE-ENTRY CHECK] DB check warning for {user_id}: {exc}")
+    if not skip_db_check:
+        try:
+            from supabase_client import supabase, supabase_retry
+            db_open = supabase_retry(
+                lambda: supabase.table("broker_trades")
+                .select("id, symbol")
+                .eq("user_id", user_id)
+                .eq("status", "OPEN")
+                .limit(1)
+                .execute()
+            )
+            if db_open and db_open.data:
+                return True, f"Existing OPEN trade in database ({db_open.data[0].get('symbol')})"
+        except Exception as exc:
+            logging.warning(f"[PRE-ENTRY CHECK] DB check warning for {user_id}: {exc}")
 
-    pos_res = order_manager.get_broker_positions(user_id)
+    pos_res = pre_pos_res if pre_pos_res is not None else order_manager.get_broker_positions(user_id)
     if pos_res["ok"]:
         for pos in pos_res["positions"]:
             pos_id = str(pos.get("symId") or "")
@@ -909,6 +962,7 @@ def _execute_entry_trade(
     risk_reward_ratio: str = "1:2",
     sl_protection_mode: str = "INDEX_ONLY",
     fallback_candle_range: float | None = None,
+    latency_ctx: dict | None = None,
 ) -> dict | None:
     """
     Validate and execute an entry order (BUY in Buyer mode, SELL in Seller mode).
@@ -918,6 +972,9 @@ def _execute_entry_trade(
     mode = normalize_trading_mode(trading_mode)
     entry_side = "SELL" if mode == "SELLER" else "BUY"
     exit_side = "BUY" if mode == "SELLER" else "SELL"
+    lctx = dict(latency_ctx or {})
+    lctx.setdefault("val_start_ist", config.format_ist_hms_ms())
+    t_val_start = time.perf_counter()
 
     # 1. Stale market-data guard + pre-entry index target/SL guard
     fresh, fresh_reason = data_fetcher.is_market_data_fresh(user_index)
@@ -945,14 +1002,7 @@ def _execute_entry_trade(
         log_error(user_id, "QTY_VALIDATION_FAILED", qty_err, severity="ERROR")
         return None
 
-    # 3. Duplicate position guard
-    dup_open, dup_reason = _has_open_position_at_broker(user_id, opt_tok, opt_sym)
-    if dup_open:
-        add_log(user_id, f"⚠️ Entry skipped to prevent duplicate trade: {dup_reason}")
-        logging.warning(f"[ENTRY_VALIDATION] REJECTED user={user_id} strat={user_strategy} reason=duplicate_position ({dup_reason})")
-        return None
-
-    # 4. Seller Margin & Available-Funds validation
+    # 3. Seller Margin & Available-Funds validation
     if mode == "SELLER":
         add_log(user_id, f"🔍 Validating Seller margin for SELL {opt_sym} qty={valid_qty}...")
         margin_res = order_manager.check_order_margin(
@@ -981,23 +1031,7 @@ def _execute_entry_trade(
         f"mode={mode} qty={valid_qty}"
     )
 
-    # 5. Store Strategy Signal
-    strat_id = store_strategy_trade(
-        user_id=user_id,
-        symbol=opt_sym,
-        qty=valid_qty,
-        entry_price=strat_entry_price,
-        sl=strat_sl_price,
-        target=strat_target_price,
-        side=entry_side,
-        strategy_name=user_strategy,
-        trading_mode=mode,
-        option_type=target_opt_type,
-        exchange="NFO",
-        index_name=user_index,
-    )
-
-    # 6. Place Entry Order under per-user sync lock + one-open-trade check
+    # 4. Place Entry Order under per-user sync lock + single-query one-open-trade & broker position check
     sync_lock = broker_sync._get_user_sync_lock(user_id)
     with sync_lock:
         perm_ok, perm_reason = acquire_client_entry_permission(user_id, user_strategy)
@@ -1006,6 +1040,16 @@ def _execute_entry_trade(
             logging.warning(f"[ENTRY PERM BLOCKED] user={user_id} strat={user_strategy} reason={perm_reason}")
             return None
         try:
+            pre_pos_res = order_manager.get_broker_positions(user_id)
+            dup_open, dup_reason = _has_open_position_at_broker(
+                user_id, opt_tok, opt_sym, pre_pos_res=pre_pos_res, skip_db_check=True
+            )
+            if dup_open:
+                add_log(user_id, f"⚠️ Entry skipped to prevent duplicate trade: {dup_reason}")
+                logging.warning(f"[ENTRY_VALIDATION] REJECTED user={user_id} strat={user_strategy} reason=duplicate_position ({dup_reason})")
+                return None
+            lctx["val_end_ist"] = config.format_ist_hms_ms()
+            lctx["val_ms"] = round((time.perf_counter() - t_val_start) * 1000.0, 1)
             return _execute_entry_under_lock(
                 user_id=user_id,
                 user_index=user_index,
@@ -1019,7 +1063,7 @@ def _execute_entry_trade(
                 option_ltp=option_ltp,
                 target_opt_type=target_opt_type,
                 signal_direction=signal_direction,
-                strat_id=strat_id,
+                strat_id=None,
                 strat_entry_price=strat_entry_price,
                 strat_sl_price=strat_sl_price,
                 strat_target_price=strat_target_price,
@@ -1031,6 +1075,8 @@ def _execute_entry_trade(
                 rr_label=parse_risk_reward_ratio(risk_reward_ratio)[0],
                 prot_mode=normalize_sl_protection_mode(sl_protection_mode),
                 fallback_candle_range=fallback_candle_range,
+                pre_pos_res=pre_pos_res,
+                latency_ctx=lctx,
             )
         finally:
             release_client_entry_permission(user_id)
@@ -1061,13 +1107,16 @@ def _execute_entry_under_lock(
     rr_label: str,
     prot_mode: str,
     fallback_candle_range: float | None,
+    pre_pos_res: dict | None = None,
+    latency_ctx: dict | None = None,
 ) -> dict | None:
     if True:
+        lctx = dict(latency_ctx or {})
         baseline_net_qty = None
         try:
-            pre_pos_res = order_manager.get_broker_positions(user_id)
-            if pre_pos_res.get("ok"):
-                pre_pos = broker_sync._match_position(pre_pos_res.get("positions", []), opt_sym, opt_tok)
+            pos_res = pre_pos_res if pre_pos_res is not None else order_manager.get_broker_positions(user_id)
+            if pos_res.get("ok"):
+                pre_pos = broker_sync._match_position(pos_res.get("positions", []), opt_sym, opt_tok)
                 baseline_net_qty = broker_sync._safe_int(
                     (pre_pos.get("netQty") if pre_pos.get("netQty") is not None else pre_pos.get("netqty")) if pre_pos else 0,
                     0,
@@ -1087,39 +1136,186 @@ def _execute_entry_under_lock(
             add_log(user_id, f"⚠️ Entry rejected right before order submission: {ltp_err_final}")
             return None
 
+        import pending_orders
+        entry_remarks = order_manager._unique_remarks("BOTSELL" if mode == "SELLER" else "BOTBUY")
+        pending_ok, pending_row, pending_err = pending_orders.create_submitting_pending_order(
+            user_id,
+            {
+                "strategy_id": user_strategy,
+                "index_name": user_index,
+                "symbol": opt_sym,
+                "sym_id": opt_tok,
+                "option_type": target_opt_type,
+                "trading_mode": mode,
+                "transaction_type": entry_side,
+                "quantity": valid_qty,
+                "remarks": entry_remarks,
+                "signal_direction": signal_direction,
+                "expiry": expiry,
+                "lots": lots,
+                "lot_size_used": resolved_lot_size,
+                "index_entry_price": strat_entry_price,
+                "index_sl": strat_sl_price,
+                "index_target": strat_target_price,
+                "risk_reward_ratio": rr_label,
+                "sl_protection_mode": prot_mode,
+                "protective_option_sl": None,
+                "baseline_net_qty": baseline_net_qty,
+            },
+        )
+        if not pending_ok or pending_row is None:
+            add_log(user_id, f"🚫 {pending_err or 'Previous order is still being verified with the broker.'}")
+            return None
+        pending_id = pending_row.get("id")
+
+        order_sub_ist = config.format_ist_hms_ms()
+        t_order_sub = time.perf_counter()
+        add_log(user_id, f"📤 Order Submitted: {entry_side} {opt_sym} qty={valid_qty} ({mode})")
         logging.info(
             f"[ORDER_SUBMISSION_STARTED] user={user_id} strat={user_strategy} side={entry_side} "
-            f"sym={opt_sym} token={opt_tok} qty={valid_qty}"
+            f"sym={opt_sym} token={opt_tok} qty={valid_qty} remarks={entry_remarks}"
         )
         if mode == "SELLER":
-            entry_res = order_manager.place_sell_entry_order(user_id, opt_tok, opt_sym, valid_qty)
+            entry_res = order_manager.place_sell_entry_order(user_id, opt_tok, opt_sym, valid_qty, remarks=entry_remarks)
         else:
-            entry_res = order_manager.place_buy_order(user_id, opt_tok, opt_sym, valid_qty)
+            entry_res = order_manager.place_buy_order(user_id, opt_tok, opt_sym, valid_qty, remarks=entry_remarks)
+        broker_ack_ist = config.format_ist_hms_ms()
+        t_broker_ack = time.perf_counter()
 
         if not entry_res.get("success"):
             err_msg = entry_res.get("message", "Unknown broker error")
-            err_type = "ORDER_UNCERTAIN" if entry_res.get("uncertain") else "ORDER_FAILED"
+            is_uncertain = bool(entry_res.get("uncertain"))
+            err_type = "ORDER_UNCERTAIN" if is_uncertain else "ORDER_FAILED"
+            if is_uncertain:
+                # Never treat timeout/unclear outcome as FAILED_CONFIRMED — keep client blocked
+                pending_orders.update_pending_order(
+                    pending_id,
+                    user_id,
+                    {
+                        "order_status": "PENDING",
+                        "broker_status": "UNCERTAIN_TIMEOUT",
+                        "last_error": err_msg,
+                    },
+                )
+            else:
+                pending_orders.update_pending_order(
+                    pending_id,
+                    user_id,
+                    {
+                        "order_status": "FAILED_CONFIRMED",
+                        "broker_status": "REJECTED_ON_SUBMIT",
+                        "last_error": err_msg,
+                    },
+                )
             add_log(user_id, f"❌ {entry_side} order failed: {err_msg}")
             logging.error(f"[ORDER_REJECTED] user={user_id} side={entry_side} sym={opt_sym} reason={err_msg} | raw={entry_res.get('raw')}")
             log_error(user_id, err_type, err_msg, raw=entry_res.get("raw"), severity="ERROR")
             return None
 
-        entry_order_id = entry_res["order_id"]
+        entry_order_id = str(entry_res["order_id"])
+        pending_orders.update_pending_order(
+            pending_id,
+            user_id,
+            {
+                "order_id": entry_order_id,
+                "order_status": "ACKNOWLEDGED",
+                "broker_status": "ACKNOWLEDGED",
+            },
+        )
+        add_log(user_id, f"📥 Broker Acknowledged: Order ID={entry_order_id} ({entry_side} {opt_sym})")
         logging.info(
             f"[ORDER_SUBMITTED] user={user_id} strat={user_strategy} side={entry_side} "
             f"sym={opt_sym} order_id={entry_order_id} qty={valid_qty}"
         )
+
+        # Persist strategy_trades record after order acknowledgement so DB write never delays submission
+        if strat_id is None:
+            strat_id = store_strategy_trade(
+                user_id=user_id,
+                symbol=opt_sym,
+                qty=valid_qty,
+                entry_price=strat_entry_price,
+                sl=strat_sl_price,
+                target=strat_target_price,
+                side=entry_side,
+                strategy_name=user_strategy,
+                trading_mode=mode,
+                option_type=target_opt_type,
+                exchange="NFO",
+                index_name=user_index,
+            )
         exec_info = order_manager.wait_and_get_order_execution(
             user_id=user_id,
             order_id=entry_order_id,
             fallback_price=option_ltp,
         )
 
-        if exec_info["is_rejected"] or exec_info["filled_qty"] <= 0:
-            msg = f"Order {entry_order_id} not executed. Status: {exec_info['status']}"
+        # Bounded cancel + fill-race polling for accepted-but-still-unfilled orders
+        if not exec_info["is_rejected"] and int(exec_info.get("filled_qty") or 0) <= 0:
+            add_log(
+                user_id,
+                f"⏳ Order {entry_order_id} accepted but unfilled/pending (status={exec_info.get('status')}). Cancelling pending order...",
+            )
+            order_manager.cancel_order(user_id, entry_order_id)
+            pending_orders.update_pending_order(
+                pending_id,
+                user_id,
+                {
+                    "order_status": "CANCEL_REQUESTED",
+                    "cancel_requested": True,
+                    "broker_status": str(exec_info.get("status") or "pending"),
+                },
+            )
+            for _delay in (0.3, 0.5, 0.8):
+                post_cancel_exec = order_manager.wait_and_get_order_execution(
+                    user_id=user_id,
+                    order_id=entry_order_id,
+                    fallback_price=option_ltp,
+                    timeout_polls=1,
+                )
+                exec_info = post_cancel_exec
+                if int(exec_info.get("filled_qty") or 0) > 0 or exec_info.get("is_rejected"):
+                    break
+                time.sleep(_delay)
+
+        if exec_info["is_rejected"] and int(exec_info.get("filled_qty") or 0) <= 0:
+            ord_status = str(exec_info.get("status") or "rejected").lower()
+            term_state = "CANCELLED" if ord_status in ("cancelled", "canceled") else "REJECTED"
+            msg = f"Order {entry_order_id} {term_state.lower()}. Status: {exec_info['status']}"
+            pending_orders.update_pending_order(
+                pending_id,
+                user_id,
+                {
+                    "order_status": term_state,
+                    "broker_status": ord_status,
+                    "filled_quantity": 0,
+                    "last_reconciled_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    "last_error": msg,
+                },
+            )
             add_log(user_id, f"❌ {msg}")
-            logging.error(f"[ORDER_REJECTED] user={user_id} order_id={entry_order_id} reason={msg}")
+            logging.error(f"[ORDER_NOT_FILLED] user={user_id} order_id={entry_order_id} terminal={term_state} reason={msg}")
             log_error(user_id, "ORDER_NOT_FILLED", msg, raw=exec_info.get("order"), severity="ERROR")
+            return None
+
+        if int(exec_info.get("filled_qty") or 0) <= 0:
+            # Unresolved / still pending after bounded cancel polling — KEEP CLIENT BLOCKED
+            ord_status = str(exec_info.get("status") or "pending").lower()
+            msg = f"Order {entry_order_id} still pending verification (status={ord_status}). New entries blocked."
+            pending_orders.update_pending_order(
+                pending_id,
+                user_id,
+                {
+                    "order_status": "CANCEL_REQUESTED" if pending_row.get("cancel_requested") else "PENDING",
+                    "broker_status": ord_status,
+                    "filled_quantity": 0,
+                    "last_reconciled_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    "last_error": msg,
+                },
+            )
+            add_log(user_id, f"⏳ Previous order is still being verified with the broker. New entries are temporarily blocked for your account. ({msg})")
+            logging.error(f"[ORDER_PENDING_UNRESOLVED] user={user_id} order_id={entry_order_id} status={ord_status}")
+            log_error(user_id, "ORDER_PENDING_UNRESOLVED", msg, raw=exec_info.get("order"), severity="ERROR")
             return None
 
         actual_qty = int(exec_info["filled_qty"])
@@ -1129,15 +1325,54 @@ def _execute_entry_under_lock(
                 f"⚠️ Partial entry fill for {opt_sym}: filled {actual_qty}/{valid_qty}. Cancelling pending remainder...",
             )
             order_manager.cancel_order(user_id, entry_order_id)
-            post_cancel_exec = order_manager.wait_and_get_order_execution(
-                user_id=user_id,
-                order_id=entry_order_id,
-                fallback_price=option_ltp,
-                timeout_polls=1,
+            pending_orders.update_pending_order(
+                pending_id,
+                user_id,
+                {
+                    "order_status": "PARTIALLY_FILLED",
+                    "cancel_requested": True,
+                    "filled_quantity": actual_qty,
+                },
             )
-            if int(post_cancel_exec.get("filled_qty") or 0) > actual_qty:
-                actual_qty = int(post_cancel_exec["filled_qty"])
-                exec_info = post_cancel_exec
+            for _pdelay in (0.3, 0.5):
+                post_cancel_exec = order_manager.wait_and_get_order_execution(
+                    user_id=user_id,
+                    order_id=entry_order_id,
+                    fallback_price=option_ltp,
+                    timeout_polls=1,
+                )
+                if int(post_cancel_exec.get("filled_qty") or 0) > actual_qty:
+                    actual_qty = int(post_cancel_exec["filled_qty"])
+                    exec_info = post_cancel_exec
+                elif post_cancel_exec.get("is_rejected") or str(post_cancel_exec.get("status") or "").lower() in (
+                    "complete", "completed", "executed", "cancelled", "canceled"
+                ):
+                    exec_info = post_cancel_exec
+                    break
+                time.sleep(_pdelay)
+
+        fill_ist = config.format_ist_hms_ms()
+        t_fill_perf = time.perf_counter()
+        t0_perf = lctx.get("t0_perf")
+        if t0_perf is not None:
+            sub_ms = round((t_order_sub - t0_perf) * 1000.0, 1)
+            ack_ms = round((t_broker_ack - t0_perf) * 1000.0, 1)
+            fill_ms = round((t_fill_perf - t0_perf) * 1000.0, 1)
+            add_log(
+                user_id,
+                f"[ENTRY LATENCY]\n"
+                f"Strategy: {user_strategy.upper()}\n"
+                f"Breakout-to-Signal: {lctx.get('breakout_to_signal_ms', '—')} ms\n"
+                f"Signal Generated: {lctx.get('signal_ts_ist', '—')}\n"
+                f"Client Processing Started: {lctx.get('client_start_ist', '—')}\n"
+                f"Option Selection Started: {lctx.get('opt_start_ist', '—')}\n"
+                f"Option Selection Completed: {lctx.get('opt_end_ist', '—')}\n"
+                f"Validation Completed: {lctx.get('val_end_ist', '—')}\n"
+                f"Order Submission Started: {order_sub_ist}\n"
+                f"Broker Acknowledgement: {broker_ack_ist}\n"
+                f"Actual Fill Confirmation: {fill_ist}\n"
+                f"Trigger-to-Submission: {sub_ms} ms | Trigger-to-Acknowledgement: {ack_ms} ms | Trigger-to-Actual-Fill: {fill_ms} ms",
+            )
 
         executed_price = float(exec_info["avg_price"] or option_ltp)
         add_log(user_id, f"✅ {entry_side} executed ({mode}) at ₹{executed_price:.2f} | Qty: {actual_qty} | Order: {entry_order_id}")
@@ -1195,6 +1430,31 @@ def _execute_entry_under_lock(
             protective_option_sl=protective_option_sl,
             bot_trade_uuid=bot_trade_uuid,
             baseline_net_qty=baseline_net_qty,
+        )
+        final_b_status = str(exec_info.get("status") or "complete").lower()
+        is_term_complete = (actual_qty >= valid_qty > 0) or final_b_status in ("complete", "completed", "executed")
+        is_term_cancelled = final_b_status in ("cancelled", "canceled") and int(exec_info.get("pending_qty") or 0) == 0
+        if not db_trade_id:
+            next_pend_status = "OPEN"
+        elif is_term_complete:
+            next_pend_status = "COMPLETED"
+        elif is_term_cancelled:
+            next_pend_status = "CANCELLED"
+        else:
+            next_pend_status = "PARTIALLY_FILLED"
+
+        pending_orders.update_pending_order(
+            pending_id,
+            user_id,
+            {
+                "order_id": entry_order_id,
+                "filled_quantity": actual_qty,
+                "avg_fill_price": executed_price,
+                "protective_option_sl": protective_option_sl,
+                "order_status": next_pend_status,
+                "broker_status": final_b_status,
+                "last_reconciled_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            },
         )
 
         sl_order_id = "NONE"
@@ -2243,20 +2503,31 @@ def _run_bot_logic(user_config: dict) -> None:
 
                 clear_setup(user_id)
 
-                add_log(user_id, f"[{strat_display_name.upper()}]\n📊 Candle ({t_str})\nOpen : {latest['open']:.2f}\nHigh : {latest['high']:.2f}\nLow  : {latest['low']:.2f}\nClose: {latest['close']:.2f}")
-                add_log(user_id, f"📉 EMA5: {latest['EMA5']:.2f}")
+                c_win = config.format_candle_window_ist(s_time, 5)
+                add_log(
+                    user_id,
+                    f"[{strat_display_name.upper()}] CANDLE DATA\n"
+                    f"Index: {user_index}\n"
+                    f"Candle Time: {c_win}\n"
+                    f"Timeframe: 5 Minutes | Status: COMPLETED\n"
+                    f"Open: {latest['open']:.2f} | High: {latest['high']:.2f} | Low: {latest['low']:.2f} | Close: {latest['close']:.2f}\n"
+                    f"EMA5: {latest['EMA5']:.2f}",
+                )
 
                 if setup:
                     set_setup(user_id, setup)
                     if user_strategy == "strategy_two":
                         candle_size = setup['high'] - setup['low']
-                        add_log(user_id, f"📊 Candle Size: {candle_size:.2f} points")
-                        add_log(user_id, f"✅ Small candle valid\n🧠 Setup detected\nWaiting for breakdown below {setup['low']:.2f}")
+                        add_log(
+                            user_id,
+                            f"✅ [STRATEGY 2] Setup Activated ({c_win}) | Size={candle_size:.2f} pts <= 25.00 | "
+                            f"Waiting for breakdown below {setup['low']:.2f}",
+                        )
                     else:
-                        add_log(user_id, f"🧠 Setup detected\nLow above EMA → Bullish strength\nWaiting for breakdown below {setup['low']:.2f}")
+                        add_log(user_id, f"🧠 Setup detected ({c_win}) — Waiting for breakdown below {setup['low']:.2f}")
                 else:
-                    add_log(user_id, "❌ No setup — candle not above EMA")
-                    add_log(user_id, "⏳ Waiting for next candle...")
+                    rej_reason = "Low <= EMA5" if float(latest['low']) <= float(latest['EMA5']) else "Candle size > 25.00 pts"
+                    add_log(user_id, f"❌ [STRATEGY 2] Setup Rejected ({c_win}) — Reason: {rej_reason}")
 
         setup = get_setup(user_id)
 
@@ -2417,6 +2688,9 @@ def _run_bot_logic(user_config: dict) -> None:
                     continue
 
                 last_processed_signal_times[sig_strat] = float(signal["timestamp"])
+                t0_perf = time.perf_counter()
+                client_start_ist = config.format_ist_hms_ms()
+                sig_ts_ist = config.format_ist_hms_ms(signal.get("timestamp"))
 
                 # Always re-read latest user config values
                 trading_mode = normalize_trading_mode(user_config.get("trading_mode") or get_user_trading_mode(user_id))
@@ -2452,10 +2726,12 @@ def _run_bot_logic(user_config: dict) -> None:
                         f"🔥 Strategy Three {pat_name} ({sig_dir}) breakout at {index_ltp:.2f} | "
                         f"SL={sl_price:.2f} (1pt buffer) | Target={target_price:.2f} ({risk_reward_ratio})",
                     )
+                    opt_start_ist = config.format_ist_hms_ms()
                     logging.info(f"[OPTION_SELECTION_STARTED] user={user_id} index={user_index} strat=strategy_three mode={trading_mode}")
                     opt_tok, opt_sym, option_ltp, target_opt_type, sig_dir, expiry = resolve_option_for_mode(
                         user_id, signal, user_index, trading_mode, min_premium=180.0, max_premium=250.0
                     )
+                    opt_end_ist = config.format_ist_hms_ms()
                     logging.info(f"[OPTION_SELECTED] User={user_id} Mode={trading_mode} Token={opt_tok} Symbol={opt_sym} LTP={option_ltp} Expiry={expiry}")
                     s3_setup = {
                         "high": pat_high,
@@ -2490,6 +2766,14 @@ def _run_bot_logic(user_config: dict) -> None:
                             risk_reward_ratio=risk_reward_ratio,
                             sl_protection_mode="INDEX_ONLY",
                             fallback_candle_range=abs(pat_high - pat_low),
+                            latency_ctx={
+                                "t0_perf": t0_perf,
+                                "breakout_to_signal_ms": signal.get("breakout_to_signal_ms", "—"),
+                                "signal_ts_ist": sig_ts_ist,
+                                "client_start_ist": client_start_ist,
+                                "opt_start_ist": opt_start_ist,
+                                "opt_end_ist": opt_end_ist,
+                            },
                         )
                         if new_trade:
                             active_trade = new_trade
@@ -2529,10 +2813,12 @@ def _run_bot_logic(user_config: dict) -> None:
                             f"Entry={entry_price:.2f} | SL={sl_price:.2f} | Target={target_price:.2f} ({risk_reward_ratio})",
                         )
 
+                        opt_start_ist = config.format_ist_hms_ms()
                         logging.info(f"[OPTION_SELECTION_STARTED] user={user_id} index={user_index} strat={sig_strat} mode={trading_mode}")
                         opt_tok, opt_sym, option_ltp, target_opt_type, sig_dir, expiry = resolve_option_for_mode(
                             user_id, signal, user_index, trading_mode
                         )
+                        opt_end_ist = config.format_ist_hms_ms()
                         logging.info(f"[OPTION_SELECTED] User={user_id} Mode={trading_mode} Token={opt_tok} Symbol={opt_sym} LTP={option_ltp} Expiry={expiry}")
                         add_log(user_id, f"🔍 Instrument selected ({trading_mode}): tok={opt_tok} sym={opt_sym} ltp={option_ltp}")
 
@@ -2562,6 +2848,14 @@ def _run_bot_logic(user_config: dict) -> None:
                                 risk_reward_ratio=risk_reward_ratio,
                                 sl_protection_mode=sl_protection_mode,
                                 fallback_candle_range=candle_range,
+                                latency_ctx={
+                                    "t0_perf": t0_perf,
+                                    "breakout_to_signal_ms": signal.get("breakout_to_signal_ms", "—"),
+                                    "signal_ts_ist": sig_ts_ist,
+                                    "client_start_ist": client_start_ist,
+                                    "opt_start_ist": opt_start_ist,
+                                    "opt_end_ist": opt_end_ist,
+                                },
                             )
                             if new_trade:
                                 active_trade = new_trade
@@ -2583,5 +2877,12 @@ def _run_bot_logic(user_config: dict) -> None:
                             )
                             clear_setup(user_id)
 
-        time.sleep(1)
+        if active_trade is None:
+            last_sig_seq = data_fetcher.wait_for_signal_event(
+                user_index,
+                locals().get("last_sig_seq", data_fetcher.get_signal_seq(user_index)),
+                timeout=1.0,
+            )
+        else:
+            time.sleep(1)
 

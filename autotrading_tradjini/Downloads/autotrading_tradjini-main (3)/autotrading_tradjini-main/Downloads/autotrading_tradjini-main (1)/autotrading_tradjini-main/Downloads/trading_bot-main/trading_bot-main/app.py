@@ -482,9 +482,13 @@ def bot_status(session_token: str):
     trading_mode = get_user_trading_mode(user_id)
     import broker_sync
     import data_fetcher
+    import pending_orders
     sync_status = broker_sync.get_user_sync_status(user_id)
     md_health = data_fetcher.get_market_data_health()
     opt_select = data_fetcher.OPTION_SELECT_STATUS.get(user_id)
+    pending_vis = pending_orders.format_pending_order_visibility(
+        pending_orders.get_unresolved_pending_order(user_id)
+    )
 
     if session:
         return {
@@ -495,6 +499,7 @@ def bot_status(session_token: str):
             "sync_status": sync_status,
             "market_data_health": md_health,
             "option_selection": opt_select,
+            "pending_order": pending_vis,
         }
 
     return {
@@ -504,6 +509,7 @@ def bot_status(session_token: str):
         "sync_status": sync_status,
         "market_data_health": md_health,
         "option_selection": opt_select,
+        "pending_order": pending_vis,
     }
 
 @app.post("/start-bot")
@@ -523,6 +529,9 @@ def start_bot_api(config: BotConfig):
             return {"error": "User is not approved by admin. Cannot start bot."}
     except Exception:
         return {"error": "Failed to verify user status"}
+
+    if not broker_sync.is_startup_recovery_ready():
+        return {"error": "Startup recovery is in progress or database is unavailable. Trading entries are temporarily blocked."}
 
     if not has_session(user_id):
         return {"error": "Broker not connected. Call /connect-broker first."}
@@ -1063,6 +1072,13 @@ def admin_dashboard(admin_token: str, strategy: str | None = None):
                 })
             if open_trades_list:
                 u["has_open_position"] = True
+            try:
+                import pending_orders
+                u["pending_order"] = pending_orders.format_pending_order_visibility(
+                    pending_orders.get_unresolved_pending_order(u_id)
+                )
+            except Exception:
+                u["pending_order"] = None
                 u["open_positions_count"] = len(open_trades_list)
                 u["open_trades"] = open_trades_list
                 u["open_trade"] = open_trades_list[0]

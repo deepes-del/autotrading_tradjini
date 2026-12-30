@@ -18,7 +18,22 @@ from urllib.parse import quote
 
 import pandas as pd
 import requests
+from requests.adapters import HTTPAdapter
 import pytz
+
+_http_tls = threading.local()
+
+
+def _get_http_session() -> requests.Session:
+    """Return a thread-local persistent requests.Session with connection pooling."""
+    sess = getattr(_http_tls, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        _http_tls.session = sess
+    return sess
 
 # ── Instrument refresh state ──────────────────────────────────────────────────
 # Tracks daily refresh without caching the full DataFrame in RAM.
@@ -901,6 +916,37 @@ def select_option_by_premium_range(
     timeout_count = 0
     ltp_failures = 0
 
+    # Check warm OPTION_LTP_CACHE (age <= 2.5s) first to avoid redundant broker REST probes;
+    # selected winner is always revalidated live before returning.
+    probe_list: list[tuple[float, int, dict]] = []
+    cache_now = time.time()
+    cache_ttl = 2.5
+    with data_fetcher.option_cache_lock:
+        for item in scan_list:
+            _, strike_val, entry = item
+            tok = str(entry.get("token") or "").strip()
+            sym = str(entry.get("symbol") or "").strip()
+            exp = entry.get("expiry")
+            cached = data_fetcher.OPTION_LTP_CACHE.get(tok) if tok else None
+            if (
+                cached is not None
+                and cached.get("price") is not None
+                and float(cached["price"]) > 0
+                and (cache_now - float(cached.get("updated_at") or 0.0)) <= cache_ttl
+            ):
+                price = float(cached["price"])
+                if min_premium <= price <= max_premium:
+                    eligible.append({
+                        "token": tok,
+                        "symbol": sym,
+                        "ltp": price,
+                        "expiry": exp,
+                        "strike": strike_val,
+                        "from_cache": True,
+                    })
+            else:
+                probe_list.append(item)
+
     def _probe_strike(item):
         global _active_option_broker_requests, _queued_option_requests
         _, strike_val, entry = item
@@ -930,47 +976,51 @@ def select_option_by_premium_range(
             return ("expired", strike_val, tok, sym, exp, None, dt_ms)
         return ("ok", strike_val, tok, sym, exp, ltp_val, dt_ms)
 
-    futures = [_GLOBAL_OPTION_SCAN_POOL.submit(_probe_strike, item) for item in scan_list]
+    futures = [_GLOBAL_OPTION_SCAN_POOL.submit(_probe_strike, item) for item in probe_list]
     try:
-        for fut in _opt_as_completed(futures, timeout=max(0.5, scan_deadline - time.monotonic())):
-            if scan_expired.is_set():
-                timed_out = True
-                break
-            status_tag, strike_val, tok, sym, exp, live_ltp, dt_ms = fut.result()
-            if status_tag == "expired":
-                timeout_count += 1
-            elif status_tag == "invalid":
-                logging.debug(f"[OPTION_STRIKE_REJECTED] user={user_id} strike={strike_val} reason=missing_token_or_symbol")
-            elif live_ltp is None or float(live_ltp) <= 0:
-                ltp_failures += 1
-                logging.debug(
-                    f"[OPTION_STRIKE_REJECTED] user={user_id} sym={sym} strike={strike_val} "
-                    f"ltp={live_ltp} duration_ms={dt_ms} reason=ltp_unavailable"
-                )
-            else:
-                price = float(live_ltp)
-                logging.debug(
-                    f"[OPTION_STRIKE_CHECK] user={user_id} sym={sym} strike={strike_val} "
-                    f"ltp=₹{price:.2f} duration_ms={dt_ms}"
-                )
-                if min_premium <= price <= max_premium:
-                    eligible.append({
-                        "token": tok,
-                        "symbol": sym,
-                        "ltp": price,
-                        "expiry": exp,
-                        "strike": strike_val,
-                    })
-                else:
-                    rej_reason = f"below_min_{min_premium:.0f}" if price < min_premium else f"above_max_{max_premium:.0f}"
+        if futures:
+            for fut in _opt_as_completed(futures, timeout=max(0.5, scan_deadline - time.monotonic())):
+                if scan_expired.is_set():
+                    timed_out = True
+                    break
+                status_tag, strike_val, tok, sym, exp, live_ltp, dt_ms = fut.result()
+                if status_tag == "expired":
+                    timeout_count += 1
+                elif status_tag == "invalid":
+                    logging.debug(f"[OPTION_STRIKE_REJECTED] user={user_id} strike={strike_val} reason=missing_token_or_symbol")
+                elif live_ltp is None or float(live_ltp) <= 0:
+                    ltp_failures += 1
                     logging.debug(
                         f"[OPTION_STRIKE_REJECTED] user={user_id} sym={sym} strike={strike_val} "
-                        f"ltp=₹{price:.2f} duration_ms={dt_ms} reason={rej_reason}"
+                        f"ltp={live_ltp} duration_ms={dt_ms} reason=ltp_unavailable"
                     )
-            if time.monotonic() >= scan_deadline:
-                timed_out = True
-                scan_expired.set()
-                break
+                else:
+                    price = float(live_ltp)
+                    with data_fetcher.option_cache_lock:
+                        data_fetcher.OPTION_LTP_CACHE[tok] = {"price": price, "updated_at": time.time()}
+                    logging.debug(
+                        f"[OPTION_STRIKE_CHECK] user={user_id} sym={sym} strike={strike_val} "
+                        f"ltp=₹{price:.2f} duration_ms={dt_ms}"
+                    )
+                    if min_premium <= price <= max_premium:
+                        eligible.append({
+                            "token": tok,
+                            "symbol": sym,
+                            "ltp": price,
+                            "expiry": exp,
+                            "strike": strike_val,
+                            "from_cache": False,
+                        })
+                    else:
+                        rej_reason = f"below_min_{min_premium:.0f}" if price < min_premium else f"above_max_{max_premium:.0f}"
+                        logging.debug(
+                            f"[OPTION_STRIKE_REJECTED] user={user_id} sym={sym} strike={strike_val} "
+                            f"ltp=₹{price:.2f} duration_ms={dt_ms} reason={rej_reason}"
+                        )
+                if time.monotonic() >= scan_deadline:
+                    timed_out = True
+                    scan_expired.set()
+                    break
     except Exception as scan_exc:
         timed_out = True
         timeout_count += 1
@@ -1023,7 +1073,45 @@ def select_option_by_premium_range(
         }
         return None, None, None, None
 
-    best = max(eligible, key=lambda c: c["ltp"])
+    # Live-revalidate any cached eligible candidates in parallel before final ranking
+    # so the highest valid live premium in [min_premium, max_premium] is always selected.
+    live_eligible = [c for c in eligible if not c.get("from_cache")]
+    cached_eligible = [c for c in eligible if c.get("from_cache")]
+
+    if cached_eligible:
+        def _reval_cached(cand):
+            with data_fetcher._fast_option_scan():
+                ltp_val = data_fetcher._fetch_option_ltp_raw(user_id, cand["token"], cand["symbol"])
+            return cand, ltp_val
+
+        reval_futs = [_GLOBAL_OPTION_SCAN_POOL.submit(_reval_cached, c) for c in cached_eligible]
+        for rf in _opt_as_completed(reval_futs, timeout=max(0.5, min(3.0, scan_deadline - time.monotonic()) if time.monotonic() < scan_deadline else 1.5)):
+            try:
+                cand, reval_ltp = rf.result()
+                if reval_ltp is not None and min_premium <= float(reval_ltp) <= max_premium:
+                    price = float(reval_ltp)
+                    cand["ltp"] = price
+                    cand["from_cache"] = False
+                    with data_fetcher.option_cache_lock:
+                        data_fetcher.OPTION_LTP_CACHE[cand["token"]] = {"price": price, "updated_at": time.time()}
+                    live_eligible.append(cand)
+            except Exception:
+                pass
+
+    if not live_eligible:
+        err_msg = (
+            f"No {index_upper} {opt_upper} in ₹{min_premium:.0f}-₹{max_premium:.0f} after live revalidation"
+        )
+        logging.warning(f"[OPTION_SCAN_FAILED] user={user_id} {err_msg}")
+        data_fetcher.OPTION_SELECT_STATUS[user_id] = {
+            "selected_symbol": None,
+            "selected_ltp": None,
+            "failure_reason": err_msg,
+            "updated_at": time.time(),
+        }
+        return None, None, None, None
+
+    best = max(live_eligible, key=lambda c: c["ltp"])
     data_fetcher.OPTION_SELECT_STATUS[user_id] = {
         "selected_symbol": best["symbol"],
         "selected_ltp": best["ltp"],
@@ -1282,7 +1370,8 @@ def _get(path: str, user_id: str, params: dict | None = None):
     url = f"{BASE_URL}{path}"
     _log_auth_check(user_id, path)
     try:
-        response = requests.get(url, headers=_headers(user_id), params=params, timeout=15)
+        sess = _get_http_session()
+        response = sess.get(url, headers=_headers(user_id), params=params, timeout=15)
         if response.status_code == 200 and not _is_auth_error(response):
             return _response_payload(response)
         elif _is_auth_error(response):
@@ -1293,7 +1382,7 @@ def _get(path: str, user_id: str, params: dict | None = None):
             print(f"[SESSION EXPIRED]\nUser: {user_id}", flush=True)
             from session_manager import attempt_broker_auto_login
             if attempt_broker_auto_login(user_id):
-                response = requests.get(url, headers=_headers(user_id), params=params, timeout=15)
+                response = sess.get(url, headers=_headers(user_id), params=params, timeout=15)
                 if response.status_code == 200:
                     logging.info(
                         f"[REQUEST RETRY SUCCESS]\n\n"
@@ -1318,7 +1407,8 @@ def _post_form(path: str, user_id: str, payload: dict):
     url = f"{BASE_URL}{path}"
     _log_auth_check(user_id, path)
     try:
-        response = requests.post(
+        sess = _get_http_session()
+        response = sess.post(
             url,
             headers=_headers(user_id, "application/x-www-form-urlencoded"),
             data=payload,
@@ -1334,7 +1424,7 @@ def _post_form(path: str, user_id: str, payload: dict):
             print(f"[SESSION EXPIRED]\nUser: {user_id}", flush=True)
             from session_manager import attempt_broker_auto_login
             if attempt_broker_auto_login(user_id):
-                response = requests.post(
+                response = sess.post(
                     url,
                     headers=_headers(user_id, "application/x-www-form-urlencoded"),
                     data=payload,
@@ -1790,24 +1880,25 @@ def _request_strict(
 
     def _call():
         m = method.upper()
+        sess = _get_http_session()
         if m == "GET":
-            return requests.get(url, headers=_headers(user_id), params=params, timeout=timeout)
+            return sess.get(url, headers=_headers(user_id), params=params, timeout=timeout)
         if m == "POST":
-            return requests.post(
+            return sess.post(
                 url,
                 headers=_headers(user_id, "application/x-www-form-urlencoded"),
                 data=data,
                 timeout=timeout,
             )
         if m == "PUT":
-            return requests.put(
+            return sess.put(
                 url,
                 headers=_headers(user_id, "application/x-www-form-urlencoded"),
                 data=data,
                 timeout=timeout,
             )
         if m == "DELETE":
-            return requests.delete(url, headers=_headers(user_id), params=params, timeout=timeout)
+            return sess.delete(url, headers=_headers(user_id), params=params, timeout=timeout)
         raise ValueError(f"Unsupported HTTP method: {method}")
 
     try:
@@ -2302,7 +2393,7 @@ def place_order_tradejini(user_id: str, payload: dict) -> dict:
     return _fail(last_msg, last_raw, uncertain=unclear)
 
 
-def place_buy_order(user_id: str, symboltoken: str, symbol: str, qty: int) -> dict:
+def place_buy_order(user_id: str, symboltoken: str, symbol: str, qty: int, remarks: str | None = None) -> dict:
     """Buyer entry (BUY MARKET). Returns structured result dict from place_order_tradejini."""
     payload = {
         "symId": str(symboltoken),
@@ -2311,12 +2402,12 @@ def place_buy_order(user_id: str, symboltoken: str, symbol: str, qty: int) -> di
         "type": "market",
         "product": "intraday",
         "validity": "day",
-        "remarks": _unique_remarks("BOTBUY"),
+        "remarks": remarks or _unique_remarks("BOTBUY"),
     }
     return place_order_tradejini(user_id, payload)
 
 
-def place_sell_entry_order(user_id: str, symboltoken: str, symbol: str, qty: int) -> dict:
+def place_sell_entry_order(user_id: str, symboltoken: str, symbol: str, qty: int, remarks: str | None = None) -> dict:
     """Seller entry (SELL MARKET). Returns structured result dict from place_order_tradejini."""
     payload = {
         "symId": str(symboltoken),
@@ -2325,7 +2416,7 @@ def place_sell_entry_order(user_id: str, symboltoken: str, symbol: str, qty: int
         "type": "market",
         "product": "intraday",
         "validity": "day",
-        "remarks": _unique_remarks("BOTSELL"),
+        "remarks": remarks or _unique_remarks("BOTSELL"),
     }
     return place_order_tradejini(user_id, payload)
 

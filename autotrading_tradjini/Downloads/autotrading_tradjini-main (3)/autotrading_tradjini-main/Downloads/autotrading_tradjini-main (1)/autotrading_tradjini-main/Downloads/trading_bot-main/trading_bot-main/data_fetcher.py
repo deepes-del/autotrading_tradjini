@@ -12,6 +12,7 @@ broker_ctx = {"access_token": str, "client_id": str}
 """
 
 import requests
+from requests.adapters import HTTPAdapter
 import pandas as pd
 import datetime
 import logging
@@ -59,8 +60,22 @@ MARKET_DATA_HEALTH = {
 
 OPTION_SELECT_STATUS: dict[str, dict] = {}
 
-INDEX_LTP_POLL_INTERVAL = 2.0
+INDEX_LTP_POLL_INTERVAL = 1.0
 TRUSTED_LIVE_LTP_SOURCES = {"tradejini_broker"}
+
+_http_tls = threading.local()
+
+
+def _get_http_session() -> requests.Session:
+    """Return a thread-local persistent requests.Session with connection pooling."""
+    sess = getattr(_http_tls, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        _http_tls.session = sess
+    return sess
 
 BASE_URL = "https://api.tradejini.com/v2"
 
@@ -197,6 +212,102 @@ _index_ltp_fetch_locks = {
 }
 _engine_started = False
 _engine_lock = threading.Lock()
+
+# Event-driven signal wake-up (per-index monotonic sequence + Condition)
+_signal_cond = threading.Condition()
+_SIGNAL_SEQ = {"NIFTY": 0, "BANKNIFTY": 0}
+
+
+def get_signal_seq(index_name: str) -> int:
+    idx = (index_name or "NIFTY").upper()
+    with _signal_cond:
+        return int(_SIGNAL_SEQ.get(idx, 0))
+
+
+def notify_signal_event(index_name: str) -> int:
+    idx = (index_name or "NIFTY").upper()
+    with _signal_cond:
+        _SIGNAL_SEQ[idx] = int(_SIGNAL_SEQ.get(idx, 0)) + 1
+        seq = _SIGNAL_SEQ[idx]
+        _signal_cond.notify_all()
+        return seq
+
+
+def wait_for_signal_event(index_name: str, last_seen_seq: int, timeout: float = 1.0) -> int:
+    """Block until a new signal is published for `index_name` or `timeout` elapses."""
+    idx = (index_name or "NIFTY").upper()
+    with _signal_cond:
+        cur = int(_SIGNAL_SEQ.get(idx, 0))
+        if cur == last_seen_seq:
+            _signal_cond.wait(timeout=max(0.05, float(timeout)))
+            cur = int(_SIGNAL_SEQ.get(idx, 0))
+        return cur
+
+
+_last_prewarm_ts = {"NIFTY": 0.0, "BANKNIFTY": 0.0}
+_prewarm_lock = threading.Lock()
+
+
+def prewarm_option_chain_for_setup(index_name: str, spot_price: float | None, option_types=("CE", "PE")) -> None:
+    """
+    When a Strategy 2 or Strategy 3 setup becomes active, register the nearest strikes
+    around spot in ACTIVE_OPTION_TOKENS so the background option engine keeps OPTION_LTP_CACHE warm.
+    """
+    if spot_price is None or float(spot_price) <= 0:
+        return
+    idx = (index_name or "NIFTY").upper().strip()
+    now = time.time()
+    with _prewarm_lock:
+        if now - _last_prewarm_ts.get(idx, 0.0) < 2.0:
+            return
+        _last_prewarm_ts[idx] = now
+
+    try:
+        import order_manager
+        owner_uid = order_manager._get_any_active_user_id()
+        if not owner_uid:
+            return
+        today_ist = config.now_ist().date()
+        candidates = []
+        with order_manager.instrument_map_lock:
+            for key, entry in order_manager.instrument_map.items():
+                parts = key.split("_")
+                if len(parts) != 3 or parts[0] != idx or parts[2] not in option_types:
+                    continue
+                try:
+                    strike_val = int(parts[1])
+                except ValueError:
+                    continue
+                exp_date = order_manager._parse_expiry_date(entry.get("expiry"))
+                if exp_date is None or exp_date < today_ist:
+                    continue
+                candidates.append((exp_date, abs(strike_val - float(spot_price)), entry))
+        if not candidates:
+            return
+        nearest_exp = min(c[0] for c in candidates)
+        near_strikes = [c for c in candidates if c[0] == nearest_exp]
+        near_strikes.sort(key=lambda c: c[1])
+        with option_cache_lock:
+            for _, _, entry in near_strikes[:16]:
+                tok = str(entry.get("token") or "").strip()
+                sym = str(entry.get("symbol") or "").strip()
+                if not tok or not sym:
+                    continue
+                existing = ACTIVE_OPTION_TOKENS.get(tok)
+                if existing:
+                    existing["last_requested"] = now
+                    users = existing.setdefault("user_ids", [])
+                    if owner_uid not in users:
+                        users.append(owner_uid)
+                else:
+                    ACTIVE_OPTION_TOKENS[tok] = {
+                        "symbol": sym,
+                        "user_id": owner_uid,
+                        "user_ids": [owner_uid],
+                        "last_requested": now,
+                    }
+    except Exception:
+        pass
 
 # Centralized Option LTP Cache and Active Set
 OPTION_LTP_CACHE = {}         # token -> {"price": float, "updated_at": float}
@@ -462,7 +573,8 @@ def _fetch_option_ltp_raw(user_id: str, symboltoken: str, symbol: str) -> float 
     for attempt in range(1, max_attempts + 1):
         try:
             _log_auth_check(user_id, "market_data")
-            response = requests.get(
+            sess = _get_http_session()
+            response = sess.get(
                 url, headers=_headers(user_id), params=params, timeout=req_timeout
             )
             if response.status_code == 200:
@@ -475,7 +587,7 @@ def _fetch_option_ltp_raw(user_id: str, symboltoken: str, symbol: str) -> float 
                 from session_manager import attempt_broker_auto_login
                 if attempt_broker_auto_login(user_id):
                     # Retry once with fresh token
-                    response = requests.get(
+                    response = sess.get(
                         url, headers=_headers(user_id), params=params, timeout=req_timeout
                     )
                     if response.status_code == 200:
@@ -551,7 +663,7 @@ def _fetch_index_ltp_broker(index_name: str) -> float | None:
                     logging.debug(
                         f"[INDEX_LTP_REQUEST] index={idx} user={user_id} token={token} attempt={attempt + 1}/2"
                     )
-                    response = requests.get(
+                    response = _get_http_session().get(
                         url, headers=_headers(user_id), params=params, timeout=5
                     )
                     dur_ms = round((time.monotonic() - req_start) * 1000.0, 1)
@@ -1178,6 +1290,7 @@ def _market_data_engine_loop():
                                 ):
                                     SHARED_SIGNALS[index_name]["strategy_three"] = None
 
+                            t_s3_b = time.perf_counter()
                             s3_sig = strategy_three.check_next_candle_breakout(
                                 index_name,
                                 s3_state,
@@ -1190,8 +1303,13 @@ def _market_data_engine_loop():
                                 if not data_fresh:
                                     s3_logs_5s.append(f"⚠️ Skipped Strategy Three entry — stale market data ({fresh_reason})")
                                 else:
+                                    s3_sig["signal_ts_ist"] = config.format_ist_timestamp()
+                                    s3_sig["breakout_to_signal_ms"] = round((time.perf_counter() - t_s3_b) * 1000.0, 2)
                                     SHARED_SIGNALS[index_name]["strategy_three"] = s3_sig
+                                    notify_signal_event(index_name)
                                 SHARED_SETUPS[index_name]["strategy_three"] = None
+                            elif s3_state.get("active_setup") is not None and live_ltp is not None:
+                                prewarm_option_chain_for_setup(index_name, float(live_ltp))
                     except Exception as ex:
                         logging.error(f"[STRATEGY THREE ERROR] Exception: {ex}", exc_info=True)
                     for _s3m in s3_logs_5s:
@@ -1254,6 +1372,7 @@ def _update_shared_setup_and_signals(
                     f"[STRATEGY_TWO_BREAKDOWN_CHECK] index={index_name} ltp={live_ltp:.2f} setup_low={setup['low']:.2f}"
                 )
             if live_ltp < setup['low']:
+                t_s2_b = time.perf_counter()
                 data_fresh, fresh_reason = is_market_data_fresh(index_name)
                 if not data_fresh:
                     logging.warning(f"[STALE DATA PROTECTION] Blocked {index_name} {strategy} entry signal: {fresh_reason}")
@@ -1265,13 +1384,15 @@ def _update_shared_setup_and_signals(
                 )
 
                 # Do NOT make blocking broker/Supabase HTTP calls while holding market_cache_lock;
-                # per-user option selection (₹180–₹220) runs in main.resolve_option_for_mode.
+                # per-user option selection (₹180–₹250) runs in main.resolve_option_for_mode.
                 SHARED_SIGNALS[index_name][strategy] = {
                     "symbol": index_name,
                     "direction": "PE",
                     "entry_price": live_ltp,
                     "strategy": strategy,
                     "timestamp": time.time(),
+                    "signal_ts_ist": config.format_ist_timestamp(),
+                    "breakout_to_signal_ms": round((time.perf_counter() - t_s2_b) * 1000.0, 2),
                     "setup": setup,
                     "opt_tok": None,
                     "opt_sym": None,
@@ -1280,10 +1401,13 @@ def _update_shared_setup_and_signals(
                 }
                 # Clear the setup once triggered so at most one signal is generated per setup
                 SHARED_SETUPS[index_name][strategy] = None
+                notify_signal_event(index_name)
                 logging.info(
                     f"[ENTRY_SIGNAL_CREATED] index={index_name} strategy={strategy} "
                     f"entry_price={live_ltp:.2f} setup_low={setup['low']:.2f}"
                 )
+        elif setup and live_ltp is not None:
+            prewarm_option_chain_for_setup(index_name, float(live_ltp), option_types=("CE", "PE"))
 
 
 def safe_yf_download(
@@ -1810,6 +1934,7 @@ def evaluate_strategy_three_intrabar(
     with market_cache_lock:
         s3_state = STRATEGY_THREE_STATE.get(idx)
         if s3_state and s3_state.get("active_setup") is not None:
+            t_s3_b = time.perf_counter()
             s3_sig = strategy_three.check_next_candle_breakout(
                 idx,
                 s3_state,
@@ -1820,6 +1945,8 @@ def evaluate_strategy_three_intrabar(
             if s3_sig is not None:
                 data_fresh, fresh_reason = is_market_data_fresh(idx)
                 if data_fresh:
+                    s3_sig["signal_ts_ist"] = config.format_ist_timestamp()
+                    s3_sig["breakout_to_signal_ms"] = round((time.perf_counter() - t_s3_b) * 1000.0, 2)
                     SHARED_SIGNALS[idx]["strategy_three"] = s3_sig
                     published_sig = s3_sig
                 else:
@@ -1830,20 +1957,24 @@ def evaluate_strategy_three_intrabar(
             elif s3_state.get("active_setup") is None:
                 SHARED_SETUPS[idx]["strategy_three"] = None
 
+    if published_sig is not None:
+        notify_signal_event(idx)
+
     for msg in buffered_logs:
         broadcast_strategy_three_log(f"[{idx}] {msg}")
     return published_sig
 
 
 def broadcast_strategy_three_log(message: str) -> None:
-    logging.info(f"[STRATEGY THREE] {message}")
+    ts_msg = config.ensure_ist_timestamp(message)
+    logging.info(f"[STRATEGY THREE] {ts_msg}")
     try:
         import main
         with main.bot_lock:
             for u_id, bot_info in list(main.running_bots.items()):
                 cfg = bot_info.get("config", {})
                 if cfg.get("strategy") in ("strategy_three", "strategy_two_and_three"):
-                    main.add_log(u_id, message)
+                    main.add_log(u_id, ts_msg)
     except Exception:
         pass
 
