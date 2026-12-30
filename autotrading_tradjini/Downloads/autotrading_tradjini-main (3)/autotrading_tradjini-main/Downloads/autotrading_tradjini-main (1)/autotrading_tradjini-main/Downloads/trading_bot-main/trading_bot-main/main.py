@@ -2682,8 +2682,8 @@ def _run_bot_logic(user_config: dict) -> None:
                     continue
 
                 ist_now = datetime.datetime.now(config.TIMEZONE)
-                if not (datetime.time(10, 0) <= ist_now.time() < datetime.time(15, 0)):
-                    add_log(user_id, f"⚠️ Ignored {sig_strat} signal at {ist_now.strftime('%H:%M:%S')} - outside 10:00 AM - 3:00 PM trading window.")
+                if not (datetime.time(9, 40) <= ist_now.time() < datetime.time(15, 0)):
+                    add_log(user_id, f"⚠️ Ignored {sig_strat} signal at {ist_now.strftime('%H:%M:%S')} - outside 9:40 AM - 3:00 PM trading window.")
                     last_processed_signal_times[sig_strat] = float(signal["timestamp"])
                     continue
 
