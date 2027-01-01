@@ -1788,6 +1788,78 @@ function toggleExecDetails(idx) {
   if (el) el.style.display = (el.style.display === 'none' || !el.style.display) ? 'table-row' : 'none';
 }
 
+let _inflightBrokerExits = new Set();
+async function exitBrokerTradeRow(uid, symbol, stratLabel, tradeId, remQty, tMode, btnEl) {
+  const key = `${uid}:${tradeId}`;
+  if (_inflightBrokerExits.has(key)) {
+    showToast('Exit already in progress for this trade.', '#f59e0b');
+    return;
+  }
+  const uObj = (allUsersCache || []).find(x => x.user_id === uid) || {};
+  const clientName = uObj.name || uid;
+  const confirmMsg =
+    `Confirm Admin Exit?\n\n` +
+    `Client: ${clientName} (${uid})\n` +
+    `Contract: ${symbol}\n` +
+    `Strategy: ${stratLabel}\n` +
+    `Execution Mode: ${tMode}\n` +
+    `Remaining Qty: ${remQty}\n\n` +
+    `This will submit a closing order via the client's broker connection.`;
+  if (!confirm(confirmMsg)) return;
+
+  _inflightBrokerExits.add(key);
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = '⏳ EXITING…';
+  }
+  const resBox = document.getElementById('broker-exit-feedback');
+  if (resBox) {
+    resBox.style.display = 'block';
+    resBox.style.borderColor = '#3b82f6';
+    resBox.style.background = '#0b192e';
+    resBox.style.color = '#bfdbfe';
+    resBox.textContent = `⏳ Submitting exit order for ${clientName} (${uid}) · ${symbol} (Qty: ${remQty})…`;
+  }
+  try {
+    const d = await postAdmin('/admin/exit-trade', {user_id: uid, trade_id: tradeId});
+    if (d.ok) {
+      const msg = d.already_closed
+        ? `ℹ️ ${symbol}: Position already closed at broker (synced).`
+        : (d.partial
+            ? `⚠️ Partial exit for ${symbol} — Remaining Qty: ${d.remaining_qty} (Status: ${d.status || 'OPEN'})`
+            : `✅ Exit confirmed for ${symbol} — Status: ${d.status || 'CLOSED'}`);
+      if (resBox) {
+        resBox.style.borderColor = d.partial ? '#f59e0b' : '#10b981';
+        resBox.style.background = d.partial ? '#1a1506' : '#052e16';
+        resBox.style.color = d.partial ? '#fcd34d' : '#a7f3d0';
+        resBox.textContent = msg;
+      }
+      showToast(msg, d.partial ? '#f59e0b' : '#10b981');
+    } else {
+      const errTxt = d.error || 'Exit failed — check broker session or positions.';
+      if (resBox) {
+        resBox.style.borderColor = d.pending_exit ? '#f59e0b' : '#ef4444';
+        resBox.style.background = d.pending_exit ? '#1a1506' : '#450a0a';
+        resBox.style.color = d.pending_exit ? '#fcd34d' : '#fecaca';
+        resBox.textContent = `${d.pending_exit ? '⏳' : '❌'} ${errTxt}${d.reconciliation_status ? ' · Recon: ' + d.reconciliation_status : ''}`;
+      }
+      showToast(`❌ ${errTxt}`, '#ef4444');
+    }
+    await Promise.all([fetchUsers(), loadBrokerTrades(uid)]);
+  } catch (err) {
+    const errTxt = 'Network or server error while submitting admin exit.';
+    if (resBox) {
+      resBox.style.borderColor = '#ef4444';
+      resBox.style.background = '#450a0a';
+      resBox.style.color = '#fecaca';
+      resBox.textContent = `❌ ${errTxt}`;
+    }
+    showToast(`❌ ${errTxt}`, '#ef4444');
+  } finally {
+    _inflightBrokerExits.delete(key);
+  }
+}
+
 async function loadBrokerTrades(uid) {
   const body = document.getElementById('broker-body');
   body.innerHTML = '<div class="loading">Fetching real broker trades…</div>';
@@ -1848,6 +1920,12 @@ async function loadBrokerTrades(uid) {
 
       const origStratBroker = String(t.strategy_name || '').toLowerCase();
       const origStratBrokerLbl = origStratBroker === 'strategy_three' ? 'Strategy 3' : (origStratBroker === 'strategy_two' ? 'Strategy 2' : (origStratBroker === 'strategy_one' ? 'Strategy 1' : (t.strategy_name || '—')));
+      const tradeKeyId = t.id || t.bot_trade_uuid || '';
+      const canExit = statusUp === 'OPEN' && Number(remQty) > 0 && tradeKeyId;
+      const isExitingRow = reconSt === 'EXITING' || _inflightBrokerExits.has(`${uid}:${tradeKeyId}`);
+      const exitBtnHtml = canExit
+        ? `<button class="btn btn-danger btn-sm" style="min-height:28px;padding:3px 9px;font-size:.72rem;margin-top:4px;margin-right:4px" ${isExitingRow ? 'disabled' : ''} onclick="exitBrokerTradeRow('${escHtml(uid)}','${escHtml(t.symbol)}','${escHtml(origStratBrokerLbl)}','${escHtml(tradeKeyId)}',${Number(remQty)},'${escHtml(tMode)}',this)">${isExitingRow ? '⏳ EXITING' : 'EXIT TRADE'}</button>`
+        : '';
       return `<tr>
         <td style="font-size:.76rem;color:#94a3b8"><strong>In:</strong> ${escHtml(entryDateStr)} ${escHtml(entryTimeStr)}<small style="color:#64748b">${escHtml(entryTimeSrc)}</small><br><strong>Out:</strong> ${escHtml(exitDateStr)} ${escHtml(exitTimeStr)}<small style="color:#64748b">${escHtml(exitTimeSrc)}</small></td>
         <td style="font-weight:600">${escHtml(t.symbol)}<br><span class="badge" style="background:#1e293b;color:#93c5fd">${escHtml(origStratBrokerLbl)}</span> <small style="color:${isSeller ? '#fbbf24' : '#10b981'}">${escHtml(tMode)} (${escHtml(entrySide)}/${escHtml(exitSide)})</small><br><small style="color:#64748b">UUID: ${escHtml(String(botUuid).slice(0, 12))}</small></td>
@@ -1856,7 +1934,7 @@ async function loadBrokerTrades(uid) {
         <td style="font-size:.76rem">${escHtml(idxStr)}<br><small style="color:#94a3b8">RR: ${escHtml(t.risk_reward_ratio || '1:2')}</small></td>
         <td style="font-size:.74rem">In: <code>${escHtml(entryOid)}</code><br>Out: <code>${escHtml(exitOids)}</code></td>
         <td class="${pnlCls}">${pnlStr}<br><small style="color:#94a3b8">R: ₹${rPnl.toFixed(2)} · U: ₹${uPnl.toFixed(2)}</small><br><small style="color:${verColor}">${escHtml(pnlVer)}</small></td>
-        <td><span class="badge badge-${statusUp.toLowerCase()}">${escHtml(statusUp)}</span> <span class="badge" style="border:1px solid ${reconColor};color:${reconColor}">${escHtml(reconSt)}</span><br><small style="color:#94a3b8">Mon: ${escHtml(monSt)} (${escHtml(ltpAge)})</small>${reasonStr}<br><button class="btn btn-ghost btn-sm" style="min-height:26px;padding:2px 8px;font-size:.7rem;margin-top:4px" onclick="toggleExecDetails(${idx})">Details (${entryRecs.length + exitRecs.length})</button></td>
+        <td><span class="badge badge-${statusUp.toLowerCase()}">${escHtml(statusUp)}</span> <span class="badge" style="border:1px solid ${reconColor};color:${reconColor}">${escHtml(reconSt)}</span><br><small style="color:#94a3b8">Mon: ${escHtml(monSt)} (${escHtml(ltpAge)})</small>${reasonStr}<br>${exitBtnHtml}<button class="btn btn-ghost btn-sm" style="min-height:26px;padding:2px 8px;font-size:.7rem;margin-top:4px" onclick="toggleExecDetails(${idx})">Details (${entryRecs.length + exitRecs.length})</button></td>
       </tr>
       <tr id="exec-detail-${idx}" style="display:none;background:#0f172a"><td colspan="8" style="padding:10px 14px">
         <div style="font-size:.78rem;color:#e2e8f0"><strong>Bot Trade UUID:</strong> <code>${escHtml(botUuid)}</code> · <strong>Entry Order ID:</strong> <code>${escHtml(entryOid)}</code> · <strong>All Exit Order IDs:</strong> <code>${escHtml(exitOids)}</code></div>
@@ -1867,6 +1945,7 @@ async function loadBrokerTrades(uid) {
       </td></tr>`;
     }).join('');
     body.innerHTML = `
+      <div id="broker-exit-feedback" style="display:none;margin-bottom:10px;padding:10px 12px;border-radius:10px;border:1px solid #334155;font-size:.8rem"></div>
       <div style="overflow-x:auto">
         <table>
           <thead><tr>

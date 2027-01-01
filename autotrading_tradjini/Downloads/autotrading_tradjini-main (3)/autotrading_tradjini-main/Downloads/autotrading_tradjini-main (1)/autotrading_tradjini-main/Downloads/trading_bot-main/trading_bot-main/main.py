@@ -1948,8 +1948,30 @@ def _execute_exit_trade(
             log_error(user_id, "EXIT_ORDER_REJECTED", msg, raw=exec_info.get("order"), severity="CRITICAL")
             return False
 
+        confirmed_exit_qty = int(exec_info.get("filled_qty") or 0)
+        if confirmed_exit_qty <= 0:
+            active_trade["exit_order_id"] = exit_order_id
+            active_trade["exit_pending"] = True
+            try:
+                from supabase_client import supabase, safe_write_row
+                db_tid = active_trade.get("db_trade_id")
+                if db_tid is not None:
+                    safe_write_row(
+                        "broker_trades",
+                        lambda p: supabase.table("broker_trades").update(p).eq("id", db_tid).eq("user_id", user_id).execute(),
+                        {"reconciliation_status": "EXITING", "exit_order_id": str(exit_order_id)},
+                    )
+            except Exception:
+                pass
+            add_log(
+                user_id,
+                f"⏳ {reason} {exit_side} order {exit_order_id} acknowledged by broker "
+                f"(status={exec_info.get('status')}) — awaiting fill confirmation via reconciliation.",
+            )
+            return "EXIT_PENDING"
+
         actual_exit_price = float(exec_info["avg_price"] or fallback_ltp or active_trade.get("entry_price") or 0.0)
-        filled_exit_qty = int(exec_info["filled_qty"] or exit_qty)
+        filled_exit_qty = confirmed_exit_qty
         add_log(
             user_id,
             f"✅ {reason} {exit_side} executed at ₹{actual_exit_price:.2f} | Qty: {filled_exit_qty} | Order: {exit_order_id}",
@@ -2011,12 +2033,17 @@ def admin_exit_user_trade(user_id: str, trade_id: str | int | None = None) -> di
                     .eq("status", "OPEN")
                     .order("created_at", desc=True)
                 )
-                if trade_id is not None:
-                    query = query.eq("id", trade_id)
                 res = supabase_retry(lambda: query.execute())
                 rows = (res.data or []) if res else []
             except Exception as exc:
                 return {"ok": False, "user_id": user_id, "error": f"Failed querying open trades: {exc}"}
+
+            if trade_id is not None:
+                tid_str = str(trade_id)
+                rows = [
+                    r for r in rows
+                    if str(r.get("id") or "") == tid_str or str(r.get("bot_trade_uuid") or "") == tid_str
+                ]
 
             open_rows = [
                 r for r in rows
@@ -2026,6 +2053,29 @@ def admin_exit_user_trade(user_id: str, trade_id: str | int | None = None) -> di
                 ) > 0
             ]
             if not open_rows:
+                if trade_id is not None:
+                    # Verify trade_id does not belong to a different client (security check)
+                    try:
+                        tid_str = str(trade_id)
+                        other_rows = []
+                        r_uuid = supabase_retry(
+                            lambda: supabase.table("broker_trades").select("id,user_id,bot_trade_uuid,status").eq("bot_trade_uuid", tid_str).execute()
+                        )
+                        other_rows.extend((r_uuid.data or []) if r_uuid else [])
+                        if not other_rows:
+                            r_id = supabase_retry(
+                                lambda: supabase.table("broker_trades").select("id,user_id,bot_trade_uuid,status").eq("id", tid_str).execute()
+                            )
+                            other_rows.extend((r_id.data or []) if r_id else [])
+                        if any(str(orow.get("user_id") or "") != str(user_id) for orow in other_rows):
+                            return {
+                                "ok": False,
+                                "user_id": user_id,
+                                "trade_id": trade_id,
+                                "error": "Unauthorized: trade does not belong to specified client.",
+                            }
+                    except Exception:
+                        pass
                 return {
                     "ok": True,
                     "already_closed": True,
@@ -2037,6 +2087,30 @@ def admin_exit_user_trade(user_id: str, trade_id: str | int | None = None) -> di
             target_id = str(target_row.get("id") or "")
             target_uuid = str(target_row.get("bot_trade_uuid") or target_id)
             opt_sym = target_row.get("symbol") or ""
+
+            existing_exit_oid = str(target_row.get("exit_order_id") or "").strip()
+            existing_recon = str(target_row.get("reconciliation_status") or "").upper()
+            if existing_exit_oid and existing_exit_oid.lower() not in ("none", "null") and existing_recon == "EXITING":
+                st_info = None
+                try:
+                    st_info = order_manager.get_order_status(user_id, existing_exit_oid)
+                except Exception:
+                    st_info = None
+                st_str = str((st_info or {}).get("status") or "").lower()
+                if st_str not in ("rejected", "cancelled", "canceled"):
+                    try:
+                        broker_sync.reconcile_user_trades(user_id)
+                    except Exception:
+                        pass
+                    return {
+                        "ok": False,
+                        "pending_exit": True,
+                        "user_id": user_id,
+                        "trade_id": target_row.get("id"),
+                        "symbol": opt_sym,
+                        "exit_order_id": existing_exit_oid,
+                        "error": f"Exit order {existing_exit_oid} already pending broker confirmation — duplicate exit blocked.",
+                    }
 
             with _inflight_exit_lock:
                 if (target_id and target_id in _inflight_exit_trade_ids) or (
@@ -2151,6 +2225,26 @@ def admin_exit_user_trade(user_id: str, trade_id: str | int | None = None) -> di
                 or (target_id and str(mem_active.get("db_trade_id") or "") == target_id)
             ):
                 mem_active["exit_in_progress"] = False
+
+        if outcome == "EXIT_PENDING":
+            with bot_lock:
+                bot_entry = running_bots.get(user_id)
+                mem_active = bot_entry.get("active_trade") if bot_entry else None
+                if mem_active and (
+                    (target_uuid and str(mem_active.get("bot_trade_uuid") or "") == target_uuid)
+                    or (target_id and str(mem_active.get("db_trade_id") or "") == target_id)
+                ):
+                    mem_active["exit_in_progress"] = False
+            return {
+                "ok": False,
+                "pending_exit": True,
+                "user_id": user_id,
+                "trade_id": target_row.get("id"),
+                "symbol": opt_sym,
+                "status": "OPEN",
+                "reconciliation_status": "EXITING",
+                "error": f"Exit order acknowledged by broker for {opt_sym} — awaiting fill confirmation and reconciliation.",
+            }
 
         return {
             "ok": False,

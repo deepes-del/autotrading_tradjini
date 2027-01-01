@@ -985,6 +985,17 @@ def admin_dashboard(admin_token: str, strategy: str | None = None):
                 lambda: supabase.table("broker_trades").select("*").order("created_at", desc=True).execute()
             )
             all_trade_rows = (all_t_res.data or []) if all_t_res else []
+            # Dedicated query for OPEN trades so >1000 historical rows can never hide an active position
+            open_t_res = supabase_retry(
+                lambda: supabase.table("broker_trades").select("*").eq("status", "OPEN").order("created_at", desc=True).execute()
+            )
+            open_only_rows = (open_t_res.data or []) if open_t_res else []
+            seen_ids = {str(r.get("id")) for r in all_trade_rows if r.get("id") is not None}
+            for orow in open_only_rows:
+                oid_key = str(orow.get("id"))
+                if oid_key not in seen_ids:
+                    all_trade_rows.append(orow)
+                    seen_ids.add(oid_key)
             import broker_sync
             for raw_t in all_trade_rows:
                 uid = raw_t.get("user_id")
@@ -1138,6 +1149,7 @@ def admin_dashboard(admin_token: str, strategy: str | None = None):
                     "status": raw_t.get("status") or "OPEN",
                     "trade_status": display_status,
                     "entry_order_id": norm.get("entry_order_id"),
+                    "exit_order_id": raw_t.get("exit_order_id"),
                 })
 
             if open_trades_list:

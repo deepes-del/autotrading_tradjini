@@ -1217,6 +1217,203 @@ class TestZAdminOpenTradesAndSystemLogs(unittest.TestCase):
         strategy_three.process_completed_candles("NIFTY", st, df, now_ist=datetime.datetime(2026, 12, 31, 10, 10), log_fn=logs.append)
         self.assertTrue(any("[STRATEGY_3][PATTERN_REJECTED]" in m for m in logs))
 
+    def _make_fake_sb_for_trades(self, trade_rows: list[dict], user_id: str = "BHAR886198"):
+        import types
+        tables = {
+            "users": [{"user_id": user_id, "name": "Bharath", "phone": "999", "status": "approved", "bot_running": False, "created_at": "2027-01-01T04:00:00Z"}],
+            "broker_configs": [{"user_id": user_id, "updated_at": "2027-01-01T04:00:00Z"}],
+            "broker_sessions": [{"user_id": user_id, "client_id": "C1", "is_active": True, "token_created_at": "2027-01-01T04:00:00Z"}],
+            "user_bot_configs": [{"user_id": user_id, "strategy_name": "strategy_three", "index_name": "NIFTY", "mode": "1:2", "trading_mode": "BUYER", "updated_at": "2027-01-01T04:00:00Z"}],
+            "broker_trades": trade_rows,
+        }
+
+        class _Q:
+            def __init__(self, tbl):
+                self._tbl = tbl
+                self._filters = []
+            def select(self, *a, **kw): return self
+            def order(self, *a, **kw): return self
+            def limit(self, *a, **kw): return self
+            def range(self, *a, **kw): return self
+            def eq(self, col, val):
+                self._filters.append((col, val))
+                return self
+            def execute(self):
+                rows = list(tables.get(self._tbl, []))
+                for col, val in self._filters:
+                    rows = [r for r in rows if str(r.get(col)) == str(val)]
+                return types.SimpleNamespace(data=rows)
+
+        return types.SimpleNamespace(table=lambda name: _Q(name))
+
+    def test_1_to_3_open_partial_closed_consistency(self):
+        from unittest import mock
+        self._ensure_shims()
+        import app as app_mod
+        import supabase_client
+        import pending_orders
+
+        base_row = {
+            "id": "b2a7a82d-22f5-4867-8993-29456d8fdb95",
+            "bot_trade_uuid": "05f3135c-d813-4f3e-ba73-eb56c4a2d20b",
+            "user_id": "BHAR886198",
+            "symbol": "NIFTY 05JAN 25100 CE",
+            "sym_id": "SYM25100CE",
+            "option_type": "CE",
+            "strategy_name": "strategy_three",
+            "index_name": "NIFTY",
+            "trading_mode": "BUYER",
+            "entry_order_side": "BUY",
+            "executed_price": 251.45,
+            "entry_requested_qty": 65,
+            "entry_filled_qty": 65,
+            "executed_entry_qty": 65,
+            "exit_filled_qty": 0,
+            "remaining_bot_qty": 65,
+            "remaining_qty": 65,
+            "status": "OPEN",
+            "reconciliation_status": "VERIFIED",
+            "entry_order_id": "27010100004602",
+            "exit_order_id": None,
+            "created_at": "2027-01-01T04:41:05Z",
+        }
+
+        # TEST 1: 65 filled, 0 exited, 65 remaining, OPEN
+        sb1 = self._make_fake_sb_for_trades([dict(base_row)])
+        with mock.patch.object(app_mod, "validate_app_session", return_value="admin:root"), \
+             mock.patch.object(app_mod, "supabase", sb1), \
+             mock.patch.object(supabase_client, "supabase_retry", side_effect=lambda fn: fn()), \
+             mock.patch.object(app_mod, "get_user_trading_mode", return_value="BUYER"), \
+             mock.patch.object(app_mod, "is_account_approved", return_value=False), \
+             mock.patch.object(pending_orders, "get_unresolved_pending_order", return_value=None):
+            dash1 = app_mod.admin_dashboard(admin_token="adm-tok")
+            bt1 = app_mod.admin_broker_trades(admin_token="adm-tok", user_id="BHAR886198")
+        self.assertEqual(dash1["users"][0]["open_positions_count"], 1)
+        self.assertEqual(dash1["users"][0]["open_trades"][0]["remaining_qty"], 65)
+        self.assertEqual(bt1["trades"][0]["status"], "OPEN")
+        self.assertEqual(bt1["trades"][0]["remaining_bot_qty"], 65)
+
+        # TEST 2: 65 filled, 25 exited, 40 remaining, OPEN
+        part_row = dict(base_row, exit_filled_qty=25, executed_exit_qty=25, remaining_bot_qty=40, remaining_qty=40)
+        sb2 = self._make_fake_sb_for_trades([part_row])
+        with mock.patch.object(app_mod, "validate_app_session", return_value="admin:root"), \
+             mock.patch.object(app_mod, "supabase", sb2), \
+             mock.patch.object(supabase_client, "supabase_retry", side_effect=lambda fn: fn()), \
+             mock.patch.object(app_mod, "get_user_trading_mode", return_value="BUYER"), \
+             mock.patch.object(app_mod, "is_account_approved", return_value=False), \
+             mock.patch.object(pending_orders, "get_unresolved_pending_order", return_value=None):
+            dash2 = app_mod.admin_dashboard(admin_token="adm-tok")
+            bt2 = app_mod.admin_broker_trades(admin_token="adm-tok", user_id="BHAR886198")
+        self.assertEqual(dash2["users"][0]["open_trades"][0]["remaining_qty"], 40)
+        self.assertEqual(dash2["users"][0]["open_trades"][0]["trade_status"], "PARTIALLY EXITED")
+        self.assertEqual(bt2["trades"][0]["remaining_bot_qty"], 40)
+
+        # TEST 3: 65 filled, 65 exited, 0 remaining, CLOSED
+        closed_row = dict(base_row, exit_filled_qty=65, executed_exit_qty=65, remaining_bot_qty=0, remaining_qty=0, status="CLOSED", reconciliation_status="CLOSED")
+        sb3 = self._make_fake_sb_for_trades([closed_row])
+        with mock.patch.object(app_mod, "validate_app_session", return_value="admin:root"), \
+             mock.patch.object(app_mod, "supabase", sb3), \
+             mock.patch.object(supabase_client, "supabase_retry", side_effect=lambda fn: fn()), \
+             mock.patch.object(app_mod, "get_user_trading_mode", return_value="BUYER"), \
+             mock.patch.object(app_mod, "is_account_approved", return_value=False), \
+             mock.patch.object(pending_orders, "get_unresolved_pending_order", return_value=None):
+            dash3 = app_mod.admin_dashboard(admin_token="adm-tok")
+            bt3 = app_mod.admin_broker_trades(admin_token="adm-tok", user_id="BHAR886198")
+        self.assertFalse(dash3["users"][0]["has_open_position"])
+        self.assertEqual(dash3["users"][0]["open_trades"], [])
+        self.assertEqual(len(bt3["trades"]), 1)
+        self.assertEqual(bt3["trades"][0]["status"], "CLOSED")
+
+    def test_4_5_6_admin_exit_pending_cross_client_and_no_memory_pos(self):
+        from unittest import mock
+        self._ensure_shims()
+        import main
+        import order_manager
+        import broker_sync
+        import supabase_client
+
+        row_bhar = {
+            "id": "b2a7a82d-22f5-4867-8993-29456d8fdb95",
+            "bot_trade_uuid": "05f3135c-d813-4f3e-ba73-eb56c4a2d20b",
+            "user_id": "BHAR886198",
+            "symbol": "NIFTY 05JAN 25100 CE",
+            "sym_id": "SYM25100CE",
+            "option_type": "CE",
+            "strategy_name": "strategy_three",
+            "index_name": "NIFTY",
+            "trading_mode": "BUYER",
+            "entry_order_side": "BUY",
+            "executed_price": 251.45,
+            "entry_requested_qty": 65,
+            "entry_filled_qty": 65,
+            "executed_entry_qty": 65,
+            "exit_filled_qty": 0,
+            "remaining_bot_qty": 65,
+            "remaining_qty": 65,
+            "status": "OPEN",
+            "reconciliation_status": "VERIFIED",
+            "entry_order_id": "27010100004602",
+            "exit_order_id": None,
+        }
+
+        # TEST 5: Manipulated trade UUID belonging to another client must be rejected with 0 broker orders
+        sb_cross = self._make_fake_sb_for_trades([row_bhar], user_id="OTHER_USER")
+        placed_orders = []
+        with mock.patch.object(supabase_client, "supabase", sb_cross), \
+             mock.patch.object(supabase_client, "supabase_retry", side_effect=lambda fn: fn()), \
+             mock.patch.object(order_manager, "place_sell_order", side_effect=lambda *a, **k: placed_orders.append(a)):
+            res_cross = main.admin_exit_user_trade("OTHER_USER", trade_id="05f3135c-d813-4f3e-ba73-eb56c4a2d20b")
+        self.assertFalse(res_cross["ok"])
+        self.assertIn("Unauthorized", res_cross["error"])
+        self.assertEqual(placed_orders, [])
+
+        # TEST 4: Broker exit acknowledged (open pending, filled_qty=0) -> NOT CLOSED, duplicate blocked
+        sb_pend = self._make_fake_sb_for_trades([dict(row_bhar)], user_id="BHAR886198")
+        with mock.patch.object(supabase_client, "supabase", sb_pend), \
+             mock.patch.object(supabase_client, "supabase_retry", side_effect=lambda fn: fn()), \
+             mock.patch.object(supabase_client, "safe_write_row", return_value=None), \
+             mock.patch.object(order_manager, "get_broker_positions", return_value={"ok": True, "positions": [{"tsym": "NIFTY 05JAN 25100 CE", "symId": "SYM25100CE", "netQty": 65}]}), \
+             mock.patch.object(order_manager, "place_sell_order", return_value={"success": True, "order_id": "EXIT-ACK-1"}), \
+             mock.patch.object(order_manager, "wait_and_get_order_execution", return_value={"status": "open pending", "filled_qty": 0, "is_partial": False, "is_rejected": False, "avg_price": None, "trade_ids": []}), \
+             mock.patch.object(broker_sync, "register_bot_exit_order", return_value=None), \
+             mock.patch.object(main, "record_bot_exit_order_on_trade", return_value=None):
+            res_pend = main.admin_exit_user_trade("BHAR886198", trade_id="05f3135c-d813-4f3e-ba73-eb56c4a2d20b")
+        self.assertFalse(res_pend["ok"])
+        self.assertTrue(res_pend.get("pending_exit"))
+        self.assertEqual(res_pend.get("status"), "OPEN")
+
+        # Subsequent duplicate exit when DB shows EXITING + exit_order_id must block
+        exiting_row = dict(row_bhar, reconciliation_status="EXITING", exit_order_id="EXIT-ACK-1")
+        sb_dup = self._make_fake_sb_for_trades([exiting_row], user_id="BHAR886198")
+        dup_orders = []
+        with mock.patch.object(supabase_client, "supabase", sb_dup), \
+             mock.patch.object(supabase_client, "supabase_retry", side_effect=lambda fn: fn()), \
+             mock.patch.object(order_manager, "get_order_status", return_value={"status": "open pending"}), \
+             mock.patch.object(broker_sync, "reconcile_user_trades", return_value=None), \
+             mock.patch.object(order_manager, "place_sell_order", side_effect=lambda *a, **k: dup_orders.append(a)):
+            res_dup = main.admin_exit_user_trade("BHAR886198", trade_id="05f3135c-d813-4f3e-ba73-eb56c4a2d20b")
+        self.assertFalse(res_dup["ok"])
+        self.assertTrue(res_dup.get("pending_exit"))
+        self.assertEqual(dup_orders, [])
+
+        # TEST 6: No in-memory active_trade (bot stopped), admin exit via bot_trade_uuid succeeds with confirmed fill
+        with main.bot_lock:
+            main.running_bots.pop("BHAR886198", None)
+        sb_ok = self._make_fake_sb_for_trades([dict(row_bhar)], user_id="BHAR886198")
+        sell_calls = []
+        with mock.patch.object(supabase_client, "supabase", sb_ok), \
+             mock.patch.object(supabase_client, "supabase_retry", side_effect=lambda fn: fn()), \
+             mock.patch.object(order_manager, "get_broker_positions", return_value={"ok": True, "positions": [{"tsym": "NIFTY 05JAN 25100 CE", "symId": "SYM25100CE", "netQty": 65}]}), \
+             mock.patch.object(order_manager, "place_sell_order", side_effect=lambda u, t, s, q: sell_calls.append((u, s, q)) or {"success": True, "order_id": "EXIT-OK-1"}), \
+             mock.patch.object(order_manager, "wait_and_get_order_execution", return_value={"status": "complete", "filled_qty": 65, "is_partial": False, "is_rejected": False, "avg_price": 260.0, "trade_ids": ["T1"]}), \
+             mock.patch.object(broker_sync, "register_bot_exit_order", return_value=None), \
+             mock.patch.object(main, "record_bot_exit_order_on_trade", return_value=None), \
+             mock.patch.object(main, "close_broker_trade", return_value=None), \
+             mock.patch.object(broker_sync, "reconcile_user_trades", return_value=None):
+            res_ok = main.admin_exit_user_trade("BHAR886198", trade_id="05f3135c-d813-4f3e-ba73-eb56c4a2d20b")
+        self.assertTrue(res_ok["ok"])
+        self.assertEqual(sell_calls, [("BHAR886198", "NIFTY 05JAN 25100 CE", 65)])
+
 
 if __name__ == "__main__":
     unittest.main()
