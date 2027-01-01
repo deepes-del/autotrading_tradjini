@@ -4,7 +4,7 @@ app.py  –  FastAPI backend for the Tradejini multi-user trading platform.
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from auth import (
     register_user, 
     login_user, 
@@ -1007,12 +1007,15 @@ def admin_dashboard(admin_token: str, strategy: str | None = None):
             pass
 
         # 6. Fetch active bot info & live index LTP
-        from main import running_bots
+        from main import running_bots, bot_lock, _inflight_exit_lock, _inflight_exit_trade_ids
         import data_fetcher
 
         strat_filter = str(strategy or "").strip().lower()
         if strat_filter in ("", "all"):
             strat_filter = ""
+
+        with _inflight_exit_lock:
+            inflight_exit_ids = set(_inflight_exit_trade_ids)
 
         # 7. Combine
         results = []
@@ -1034,6 +1037,7 @@ def admin_dashboard(admin_token: str, strategy: str | None = None):
             u["configured_mode"] = stored_cfg.get("mode")
             u["configured_trading_mode"] = stored_cfg.get("trading_mode")
 
+            mem_active_trade = None
             if u_id in running_bots:
                 cfg = running_bots[u_id].get("config", {})
                 u["active_strategy"] = cfg.get("strategy")
@@ -1042,43 +1046,102 @@ def admin_dashboard(admin_token: str, strategy: str | None = None):
                 u["active_sl"] = cfg.get("sl")
                 u["active_target"] = cfg.get("target")
                 u["active_index"] = cfg.get("index")
+                mem_active_trade = running_bots[u_id].get("active_trade")
 
             effective_strategy = u.get("active_strategy") or configured_strategy or ""
             u["strategy"] = effective_strategy
             u["configured_strategy_mode"] = configured_strategy or effective_strategy
 
-            # Attach all open positions for this client (including actual originating strategy_name)
+            # Attach all open positions for this client (authoritative broker_trades)
             user_open = open_trades_map.get(u_id, [])
             open_trades_list = []
             for raw_t, rem_q in user_open:
                 idx_name = str(raw_t.get("index_name") or u.get("active_index") or u.get("configured_index") or "NIFTY").upper()
                 cur_idx_ltp = data_fetcher.MARKET_LTP_CACHE.get(idx_name)
+
+                # Fast non-blocking option LTP lookup from cache first, then fallback to get_ltp
+                current_opt_ltp = None
+                sym_str = str(raw_t.get("symbol") or "")
+                sym_id = raw_t.get("sym_id") or broker_sync._resolve_sym_id(sym_str, None)
+                if sym_id:
+                    with data_fetcher.option_cache_lock:
+                        cached_opt = data_fetcher.OPTION_LTP_CACHE.get(str(sym_id))
+                    if cached_opt and cached_opt.get("price") is not None:
+                        current_opt_ltp = float(cached_opt["price"])
+                    elif is_account_approved(u_id):
+                        try:
+                            ltp_val = data_fetcher.get_ltp(u_id, "NFO", sym_str, str(sym_id))
+                            if ltp_val is not None:
+                                current_opt_ltp = float(ltp_val)
+                        except Exception:
+                            pass
+
+                norm = broker_sync.normalize_trade_for_display(
+                    raw_t,
+                    user_id=u_id,
+                    current_ltp=current_opt_ltp,
+                )
+                t_id_str = str(raw_t.get("id") or "")
+                t_uuid_str = str(raw_t.get("bot_trade_uuid") or t_id_str)
+                is_exiting = (
+                    (t_id_str in inflight_exit_ids)
+                    or (t_uuid_str in inflight_exit_ids)
+                    or (
+                        mem_active_trade is not None
+                        and bool(mem_active_trade.get("exit_in_progress"))
+                        and (
+                            str(mem_active_trade.get("db_trade_id") or "") == t_id_str
+                            or str(mem_active_trade.get("bot_trade_uuid") or "") == t_uuid_str
+                        )
+                    )
+                )
+                exit_filled_q = int(norm.get("exit_filled_qty") or 0)
+                if is_exiting:
+                    display_status = "EXITING"
+                elif exit_filled_q > 0 and rem_q > 0:
+                    display_status = "PARTIALLY EXITED"
+                else:
+                    display_status = str(norm.get("status") or "OPEN").upper()
+
+                opt_type = str(raw_t.get("option_type") or "").upper()
+                if opt_type not in ("CE", "PE"):
+                    if sym_str.upper().endswith("CE") or " CE" in sym_str.upper():
+                        opt_type = "CE"
+                    elif sym_str.upper().endswith("PE") or " PE" in sym_str.upper():
+                        opt_type = "PE"
+
                 open_trades_list.append({
                     "trade_id": raw_t.get("id"),
-                    "bot_trade_uuid": raw_t.get("bot_trade_uuid") or raw_t.get("id"),
-                    "symbol": raw_t.get("symbol"),
+                    "bot_trade_uuid": t_uuid_str,
+                    "user_id": u_id,
+                    "client_name": u.get("name") or u_id,
+                    "symbol": sym_str,
+                    "option_type": opt_type,
                     "strategy_name": raw_t.get("strategy_name") or effective_strategy,
                     "index_name": idx_name,
-                    "trading_mode": raw_t.get("trading_mode") or u.get("active_trading_mode") or u["trading_mode"],
-                    "entry_side": raw_t.get("entry_order_side") or raw_t.get("side") or "BUY",
-                    "entry_price": raw_t.get("executed_price"),
+                    "trading_mode": norm.get("trading_mode") or u.get("active_trading_mode") or u["trading_mode"],
+                    "entry_side": norm.get("entry_order_side") or "BUY",
+                    "entry_price": norm.get("executed_price"),
+                    "executed_qty": norm.get("entry_filled_qty") or norm.get("executed_entry_qty") or rem_q,
+                    "exit_filled_qty": exit_filled_q,
+                    "remaining_qty": rem_q,
+                    "entry_time_ist": norm.get("entry_time_ist"),
+                    "entry_date_ist": norm.get("entry_date_ist"),
                     "index_entry_price": raw_t.get("index_entry_price"),
                     "index_sl": raw_t.get("index_sl"),
                     "index_target": raw_t.get("index_target"),
                     "current_index_ltp": cur_idx_ltp,
-                    "remaining_qty": rem_q,
+                    "current_ltp": current_opt_ltp,
+                    "unrealized_pnl": norm.get("unrealized_pnl"),
+                    "realized_pnl": norm.get("realized_pnl"),
+                    "total_gross_pnl": norm.get("total_gross_pnl"),
                     "status": raw_t.get("status") or "OPEN",
-                    "entry_order_id": raw_t.get("entry_order_id") or raw_t.get("broker_order_id"),
+                    "trade_status": display_status,
+                    "entry_order_id": norm.get("entry_order_id"),
                 })
+
             if open_trades_list:
                 u["has_open_position"] = True
-            try:
-                import pending_orders
-                u["pending_order"] = pending_orders.format_pending_order_visibility(
-                    pending_orders.get_unresolved_pending_order(u_id)
-                )
-            except Exception:
-                u["pending_order"] = None
                 u["open_positions_count"] = len(open_trades_list)
                 u["open_trades"] = open_trades_list
                 u["open_trade"] = open_trades_list[0]
@@ -1087,6 +1150,14 @@ def admin_dashboard(admin_token: str, strategy: str | None = None):
                 u["open_positions_count"] = 0
                 u["open_trades"] = []
                 u["open_trade"] = None
+
+            try:
+                import pending_orders
+                u["pending_order"] = pending_orders.format_pending_order_visibility(
+                    pending_orders.get_unresolved_pending_order(u_id)
+                )
+            except Exception:
+                u["pending_order"] = None
 
             if strat_filter:
                 from main import get_enabled_strategies
@@ -1875,6 +1946,79 @@ def validate_active_sessions_startup():
             logging.info("[SESSION VALIDATION] No users with bot_running=True found.")
     except Exception as exc:
         logging.error(f"[SESSION VALIDATION] Error during startup validation: {exc}")
+
+
+@app.get("/admin/logs")
+def admin_get_logs(
+    admin_token: str,
+    after_id: int = 0,
+    limit: int = 300,
+    category: str | None = None,
+    level: str | None = None,
+    user_id: str | None = None,
+    search: str | None = None,
+):
+    admin_id = validate_app_session(admin_token)
+    if not admin_id or not admin_id.startswith("admin:"):
+        return JSONResponse(status_code=401, content={"error": "Unauthorized"})
+    from main import get_system_logs
+    import config
+    logs_list, last_id = get_system_logs(
+        after_id=after_id,
+        limit=max(1, min(int(limit), 1000)),
+        category=category,
+        level=level,
+        user_id=user_id,
+        search=search,
+    )
+    return {
+        "status": "success",
+        "logs": logs_list,
+        "last_id": last_id,
+        "server_time_ist": config.format_ist_timestamp(),
+    }
+
+
+@app.get("/admin/logs/stream")
+def admin_stream_logs(admin_token: str, after_id: int = 0):
+    admin_id = validate_app_session(admin_token)
+    if not admin_id or not admin_id.startswith("admin:"):
+        return JSONResponse(status_code=401, content={"error": "Unauthorized"})
+
+    import json
+    from main import get_system_logs, wait_for_log_event
+
+    def _event_gen():
+        cursor = int(after_id or 0)
+        initial, latest = get_system_logs(after_id=cursor, limit=300)
+        if initial:
+            cursor = initial[-1]["id"]
+            yield f"data: {json.dumps({'logs': initial, 'last_id': latest})}\n\n"
+        else:
+            cursor = max(cursor, latest)
+            yield f"data: {json.dumps({'logs': [], 'last_id': latest})}\n\n"
+
+        while True:
+            new_seq = wait_for_log_event(cursor, timeout=12.0)
+            if new_seq > cursor:
+                batch, latest = get_system_logs(after_id=cursor, limit=200)
+                if batch:
+                    cursor = batch[-1]["id"]
+                    yield f"data: {json.dumps({'logs': batch, 'last_id': latest})}\n\n"
+                else:
+                    cursor = latest
+            else:
+                yield ": keepalive\n\n"
+
+    return StreamingResponse(
+        _event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.on_event("startup")

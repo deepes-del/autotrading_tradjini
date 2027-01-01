@@ -335,6 +335,7 @@ def process_completed_candles(
                 )
                 log_cb(
                     f"[STRATEGY 3] Opening Range ({c_win})\n"
+                    f"Opening Range Established: YES\n"
                     f"High: {c['high']:.2f}\n"
                     f"Low: {c['low']:.2f}"
                 )
@@ -368,6 +369,12 @@ def process_completed_candles(
             state["direction_bar_ts"] = c["ts"]
             state["last_direction_ts"] = c["ts"]
             last_dir_ts = c["ts"]
+            dir_win = config.format_candle_window_ist(c["ts"], 5)
+            log_cb(
+                f"[STRATEGY_3][DIRECTION_EVALUATION] Candle: {dir_win} | Close: {close_val:.2f} | "
+                f"Opening Range: [{opening_low:.2f} - {opening_high:.2f}] | "
+                f"Direction: {new_label} | Changed: {'YES' if new_dir != prev_dir else 'NO'}"
+            )
 
             if new_dir != prev_dir:
                 state["direction_epoch"] = int(state.get("direction_epoch", 0)) + 1
@@ -477,6 +484,14 @@ def process_completed_candles(
 
     matched = detect_patterns(curr_c, prev_c, curr_dir)
     if not matched:
+        expected_side = "bullish" if curr_dir == 1 else "bearish"
+        log_cb(
+            f"[STRATEGY_3][PATTERN_REJECTED]\n"
+            f"Candle Time: {curr_win}\n"
+            f"Confirmed Market Direction: {conf_dir_label}\n"
+            f"O={curr_c['open']:.2f} H={curr_c['high']:.2f} L={curr_c['low']:.2f} C={curr_c['close']:.2f}\n"
+            f"Reason: No valid {expected_side} pattern detected."
+        )
         return
 
     sig_dir = "CE" if state["direction"] == 1 else "PE"
@@ -508,13 +523,14 @@ def process_completed_candles(
         "expires_at_ts": latest_ts + datetime.timedelta(minutes=10),
     }
     log_cb(
-        f"[STRATEGY 3] PATTERN DETECTED\n"
+        f"[STRATEGY_3][PATTERN_ACCEPTED] [STRATEGY 3] PATTERN DETECTED\n"
         f"Candle Time: {curr_win}\n"
         f"Pattern: {state['active_setup']['pattern_name']}\n"
         f"Pattern Direction: {conf_dir_label}\n"
         f"Confirmed Market Direction: {conf_dir_label}\n"
-        f"Result: ACCEPTED | High={curr_c['high']:.2f}, Low={curr_c['low']:.2f}, SL={sl_level:.2f} | "
-        f"Monitoring next-candle breakout {'above' if sig_dir == 'CE' else 'below'} {trigger_level:.2f}"
+        f"Pattern High: {curr_c['high']:.2f} | Pattern Low: {curr_c['low']:.2f} | SL: {sl_level:.2f}\n"
+        f"Next-Candle Window: {state['active_setup']['next_candle_ts'].strftime('%H:%M')} - {state['active_setup']['expires_at_ts'].strftime('%H:%M')} IST\n"
+        f"Result: ACCEPTED | Monitoring next-candle breakout {'above' if sig_dir == 'CE' else 'below'} {trigger_level:.2f}"
     )
 
 
@@ -571,6 +587,28 @@ def check_next_candle_breakout(
     ltp = float(live_ltp)
     triggered = (ltp > setup["pattern_high"]) if sig_dir == "CE" else (ltp < setup["pattern_low"])
     if not triggered:
+        import time as _time
+        now_mono = _time.monotonic()
+        last_w = float(state.get("_last_wait_log_ts") or 0.0)
+        if now_mono - last_w >= 15.0:
+            state["_last_wait_log_ts"] = now_mono
+            pat_close_str = (pat_ts + datetime.timedelta(minutes=5)).strftime("%H:%M")
+            win_end_str = (pat_ts + datetime.timedelta(minutes=10)).strftime("%H:%M")
+            lvl_label = "Breakout Level" if sig_dir == "CE" else "Breakdown Level"
+            reason_txt = (
+                "Price has not crossed the pattern high."
+                if sig_dir == "CE"
+                else "Price has not crossed below the pattern low."
+            )
+            log_cb(
+                f"[STRATEGY_3][BREAKOUT_MONITOR]\n"
+                f"Pattern: {setup['pattern_name']} (closed {pat_close_str}, window {pat_close_str}-{win_end_str})\n"
+                f"Pattern High: {setup['pattern_high']:.2f} | Pattern Low: {setup['pattern_low']:.2f}\n"
+                f"{lvl_label}: {setup['trigger_level']:.2f}\n"
+                f"Current {index_name} LTP: {ltp:.2f}\n"
+                f"Status: WAITING\n"
+                f"Reason: {reason_txt}"
+            )
         return None
 
     setup["published"] = True

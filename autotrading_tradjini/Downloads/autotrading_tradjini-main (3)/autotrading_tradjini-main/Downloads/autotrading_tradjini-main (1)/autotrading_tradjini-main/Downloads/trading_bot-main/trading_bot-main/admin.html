@@ -649,6 +649,90 @@
       #users-cards-mobile { display: none; }
       #toast { bottom: 24px; }
     }
+
+    /* ── Full-Screen Log Viewer ── */
+    #fullscreen-logs-overlay {
+      display: none;
+      position: fixed;
+      inset: 0;
+      z-index: 2500;
+      background: #060b16;
+      color: var(--text);
+      flex-direction: column;
+    }
+    #fullscreen-logs-overlay.open { display: flex; }
+    .fsl-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 12px 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+    .fsl-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 10px 16px;
+      background: #0b1220;
+      border-bottom: 1px solid var(--border);
+      align-items: center;
+    }
+    .fsl-toolbar input, .fsl-toolbar select {
+      margin-bottom: 0;
+      min-height: 36px;
+      padding: 6px 10px;
+      font-size: .8rem;
+      width: auto;
+    }
+    .fsl-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px 14px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: .78rem;
+      line-height: 1.45;
+    }
+    .fsl-row {
+      padding: 8px 10px;
+      margin-bottom: 6px;
+      border-radius: 10px;
+      background: #0d1526;
+      border: 1px solid #1e293b;
+      border-left-width: 4px;
+      cursor: pointer;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .fsl-row.selected { outline: 2px solid #3b82f6; background: #111c33; }
+    .fsl-row.lvl-INFO { border-left-color: #64748b; }
+    .fsl-row.lvl-SUCCESS { border-left-color: #10b981; }
+    .fsl-row.lvl-ACCEPTED { border-left-color: #22c55e; background: #071b14; }
+    .fsl-row.lvl-WARNING { border-left-color: #f59e0b; background: #1a1506; }
+    .fsl-row.lvl-REJECTED { border-left-color: #fb7185; background: #1d0c14; }
+    .fsl-row.lvl-ERROR { border-left-color: #ef4444; background: #1e0a0e; }
+    .fsl-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+      margin-bottom: 4px;
+      font-size: .72rem;
+    }
+    .fsl-lvl {
+      padding: 1px 6px;
+      border-radius: 6px;
+      font-weight: 700;
+      font-size: .68rem;
+    }
+    .fsl-lvl-INFO { background: #1e293b; color: #cbd5e1; }
+    .fsl-lvl-SUCCESS { background: #064e3b; color: #6ee7b7; }
+    .fsl-lvl-ACCEPTED { background: #052e16; color: #4ade80; }
+    .fsl-lvl-WARNING { background: #451a03; color: #fcd34d; }
+    .fsl-lvl-REJECTED { background: #4c0519; color: #fda4af; }
+    .fsl-lvl-ERROR { background: #450a0a; color: #fca5a5; }
   </style>
 </head>
 <body>
@@ -719,6 +803,8 @@
             </div>
           </div>
           <div class="topbar-right">
+            <span id="adm-refresh-status" style="font-size:.72rem;color:#94a3b8">Connecting…</span>
+            <button class="btn btn-primary btn-sm" onclick="openFullScreenLogs()">📜 VIEW FULL-SCREEN LOGS</button>
             <button class="btn btn-ghost btn-sm" onclick="fetchUsers()"><span id="refresh-icon">↻</span></button>
             <span id="admin-badge"></span>
             <button id="logout-btn" onclick="adminLogout()">Logout</button>
@@ -748,8 +834,9 @@
 
             <div class="card">
               <div class="card-header"><span class="section-title">Quick Actions</span></div>
-              <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px">
                 <button class="btn btn-primary" onclick="switchAdminTab('clients')">👥 Manage Clients</button>
+                <button class="btn btn-primary" onclick="openFullScreenLogs()">📜 VIEW FULL-SCREEN LOGS</button>
                 <button class="btn btn-danger" onclick="exitAllTrades()">🛑 EXIT ALL TRADES</button>
               </div>
             </div>
@@ -854,9 +941,13 @@
           <section id="adm-tab-trades" class="hidden">
             <div class="card">
               <div class="card-header">
-                <span class="section-title">Active Open Trades</span>
+                <div>
+                  <span class="section-title">Active Open Trades</span>
+                  <div id="adm-trades-refresh-meta" style="font-size:.72rem;color:var(--muted);margin-top:2px">Auto-refresh every 4s</div>
+                </div>
                 <button class="btn btn-danger btn-sm" onclick="exitAllTrades()">🛑 EXIT ALL TRADES</button>
               </div>
+              <div id="adm-trades-error" style="display:none;margin-bottom:12px;padding:10px 12px;border-radius:10px;background:#450a0a;border:1px solid #ef4444;color:#fecaca;font-size:.82rem"></div>
               <div id="exit-all-summary" style="display:none;margin-bottom:14px;padding:12px 14px;border-radius:12px;background:var(--bg);border:1px solid var(--border);font-size:.82rem"></div>
               <div id="admin-open-trades-feed" class="cards-stack">
                 <div class="empty-state"><span>📭</span>No active open trades</div>
@@ -892,10 +983,11 @@
               <div class="card-header"><span class="section-title">Admin Session &amp; Controls</span></div>
               <div class="pnl-kpi-grid" style="margin-bottom:14px">
                 <div class="pnl-kpi"><div class="pnl-kpi-lbl">Session</div><div class="pnl-kpi-val" id="adm-settings-user">Admin</div></div>
-                <div class="pnl-kpi"><div class="pnl-kpi-lbl">Auto Refresh</div><div class="pnl-kpi-val">8s Live</div></div>
+                <div class="pnl-kpi"><div class="pnl-kpi-lbl">Auto Refresh</div><div class="pnl-kpi-val">4s Live</div></div>
               </div>
-              <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px">
                 <button class="btn btn-primary" onclick="fetchUsers()">↻ Refresh All Data</button>
+                <button class="btn btn-primary" onclick="openFullScreenLogs()">📜 VIEW FULL-SCREEN LOGS</button>
                 <button class="btn btn-danger" onclick="adminLogout()">Logout Admin</button>
               </div>
             </div>
@@ -1116,6 +1208,7 @@ async function adminLogin() {
 }
 
 function adminLogout() {
+  closeFullScreenLogs();
   localStorage.removeItem('admin_token');
   adminToken = null;
   clearInterval(refreshInterval);
@@ -1135,11 +1228,15 @@ function showDashboard() {
   if (setUserEl) setUserEl.textContent = admName || 'Admin';
   switchAdminTab(currentAdminTab || 'overview');
   fetchUsers();
-  refreshInterval = setInterval(fetchUsers, 8000);
+  if (refreshInterval) clearInterval(refreshInterval);
+  refreshInterval = setInterval(fetchUsers, 4000);
 }
 
 async function fetchUsers() {
   const icon = document.getElementById('refresh-icon');
+  const statusEl = document.getElementById('adm-refresh-status');
+  const errBox = document.getElementById('adm-trades-error');
+  const metaEl = document.getElementById('adm-trades-refresh-meta');
   if (icon) { icon.className = 'spin'; icon.textContent = '↻'; }
   try {
     const stratEl = document.getElementById('strategy-filter');
@@ -1147,6 +1244,16 @@ async function fetchUsers() {
     const res = await fetch(`/admin/dashboard?admin_token=${adminToken}${stratParam}`);
     const data = await res.json();
     if (data.error === 'Unauthorized') { adminLogout(); return; }
+    if (data.error) {
+      if (statusEl) statusEl.innerHTML = `<span style="color:#ef4444">🔴 Error</span>`;
+      if (errBox) { errBox.style.display = 'block'; errBox.textContent = `API Error: ${data.error}`; }
+      if (icon) { icon.className = ''; icon.textContent = '↻'; }
+      return;
+    }
+    if (errBox) { errBox.style.display = 'none'; errBox.textContent = ''; }
+    const nowStr = new Date().toLocaleTimeString('en-IN', {timeZone:'Asia/Kolkata', hour12:false});
+    if (statusEl) statusEl.innerHTML = `<span style="color:#10b981">🟢 Live</span> · ${nowStr}`;
+    if (metaEl) metaEl.textContent = `Auto-refresh 4s · Last updated ${nowStr} IST`;
 
     if (data.market_data_health) {
       const renderIdxHealth = (elId, label, h) => {
@@ -1211,20 +1318,37 @@ async function fetchUsers() {
           const otMode = String(ot.trading_mode || u.trading_mode || 'BUYER').toUpperCase();
           const otSide = String(ot.entry_side || (otMode === 'SELLER' ? 'SELL' : 'BUY')).toUpperCase();
           const idxLtpStr = ot.current_index_ltp != null ? Number(ot.current_index_ltp).toFixed(2) : '—';
+          const optLtpStr = ot.current_ltp != null ? `₹${Number(ot.current_ltp).toFixed(2)}` : '—';
+          const tStatus = String(ot.trade_status || ot.status || 'OPEN').toUpperCase();
+          const isExiting = tStatus === 'EXITING';
+          const pnlVal = ot.total_gross_pnl != null ? Number(ot.total_gross_pnl) : (ot.unrealized_pnl != null ? Number(ot.unrealized_pnl) : null);
+          const pnlStr = pnlVal != null ? `${pnlVal >= 0 ? '+' : ''}₹${pnlVal.toFixed(2)}` : '—';
+          const pnlCol = pnlVal == null ? '#94a3b8' : (pnlVal >= 0 ? '#10b981' : '#ef4444');
+          const stratRaw = String(ot.strategy_name || '').toLowerCase();
+          const stratLbl = stratRaw === 'strategy_three' ? 'Strategy 3' : (stratRaw === 'strategy_two' ? 'Strategy 2' : (stratRaw === 'strategy_one' ? 'Strategy 1' : (ot.strategy_name || '—')));
           return `
             <div class="client-card">
               <div class="client-card-top">
                 <div>
-                  <div style="font-weight:700;font-size:.94rem">${escHtml(ot.symbol)}</div>
-                  <div style="font-size:.74rem;color:var(--muted)">${escHtml(u.name)} (${escHtml(u.user_id)}) · ${escHtml(ot.strategy_name || '—')}</div>
+                  <div style="font-weight:700;font-size:.94rem">
+                    ${escHtml(ot.symbol)}
+                    <span class="badge" style="background:#1e293b;color:#93c5fd;margin-left:4px">${escHtml(ot.option_type || 'OPT')}</span>
+                    <span class="badge badge-open" style="margin-left:4px">${escHtml(tStatus)}</span>
+                  </div>
+                  <div style="font-size:.74rem;color:var(--muted)">
+                    ${escHtml(ot.client_name || u.name)} (${escHtml(u.user_id)}) · Trade #${escHtml(ot.trade_id)} · ${escHtml(stratLbl)} · ${escHtml(ot.index_name || 'NIFTY')}
+                  </div>
                 </div>
-                <button class="btn btn-danger btn-sm" onclick="exitClientTrade('${u.user_id}','${escHtml(u.name)}','${escHtml(ot.symbol)}','${escHtml(ot.trade_id)}',${ot.remaining_qty || 0})">🛑 EXIT</button>
+                <button class="btn btn-danger btn-sm" ${isExiting ? 'disabled' : ''} onclick="exitClientTrade('${u.user_id}','${escHtml(u.name)}','${escHtml(ot.symbol)}','${escHtml(ot.trade_id)}',${ot.remaining_qty || 0})">${isExiting ? '⏳ EXITING' : '🛑 EXIT'}</button>
               </div>
               <div class="client-kv-grid">
-                <div class="client-kv"><div class="k">Mode / Qty</div><div class="v">${escHtml(otMode)} (${escHtml(otSide)}) · ${ot.remaining_qty}</div></div>
-                <div class="client-kv"><div class="k">Opt / Idx Entry</div><div class="v">₹${ot.entry_price ?? '—'} / ${ot.index_entry_price ?? '—'}</div></div>
-                <div class="client-kv"><div class="k">Idx LTP</div><div class="v">${idxLtpStr}</div></div>
-                <div class="client-kv"><div class="k">SL / Target</div><div class="v">${ot.index_sl ?? '—'} / ${ot.index_target ?? '—'}</div></div>
+                <div class="client-kv"><div class="k">Txn / Mode</div><div class="v">${escHtml(otSide)} · ${escHtml(otMode)}</div></div>
+                <div class="client-kv"><div class="k">Exec / Rem Qty</div><div class="v">${ot.executed_qty ?? ot.remaining_qty ?? 0} / <strong>${ot.remaining_qty ?? 0}</strong></div></div>
+                <div class="client-kv"><div class="k">Opt Entry / LTP</div><div class="v">₹${ot.entry_price ?? '—'} / ${optLtpStr}</div></div>
+                <div class="client-kv"><div class="k">P&amp;L</div><div class="v" style="color:${pnlCol};font-weight:700">${pnlStr}</div></div>
+                <div class="client-kv"><div class="k">Entry Time</div><div class="v">${escHtml(ot.entry_time_ist || '—')}</div></div>
+                <div class="client-kv"><div class="k">Idx Entry / LTP</div><div class="v">${ot.index_entry_price ?? '—'} / ${idxLtpStr}</div></div>
+                <div class="client-kv"><div class="k">Index SL / Target</div><div class="v">${ot.index_sl ?? '—'} / ${ot.index_target ?? '—'}</div></div>
               </div>
             </div>`;
         }).join('');
@@ -1232,7 +1356,12 @@ async function fetchUsers() {
     }
 
     renderClientsList(true);
-  } catch { showToast('Failed to fetch users', '#ef4444'); }
+    populateFsLogClients();
+  } catch (e) {
+    if (statusEl) statusEl.innerHTML = `<span style="color:#ef4444">🔴 Disconnected</span>`;
+    if (errBox) { errBox.style.display = 'block'; errBox.textContent = 'Failed to refresh open trades from server. Retrying…'; }
+    showToast('Failed to fetch users', '#ef4444');
+  }
   if (icon) { icon.className = ''; icon.textContent = '↻'; }
 }
 
@@ -1788,6 +1917,266 @@ if (_admInstallBtn) {
 window.addEventListener('appinstalled', () => {
   if (_admInstallBtn) _admInstallBtn.style.display = 'none';
 });
+</script>
+
+<!-- FULL-SCREEN SYSTEM LOG VIEWER -->
+<div id="fullscreen-logs-overlay">
+  <div class="fsl-header">
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <strong style="font-size:1rem;letter-spacing:.4px">SYSTEM LIVE LOGS</strong>
+      <span id="fs-log-conn-badge" class="badge" style="background:#1e293b;color:#cbd5e1">CONNECTING…</span>
+      <span id="fs-logs-updated" style="font-size:.74rem;color:var(--muted)">Updated: —</span>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn btn-ghost btn-sm" id="fs-log-pause-btn" onclick="toggleFsLogPause()">⏸ Pause</button>
+      <button class="btn btn-ghost btn-sm" id="fs-log-autoscroll-btn" onclick="toggleFsAutoScroll()">⬇ Auto-Scroll: ON</button>
+      <button class="btn btn-ghost btn-sm" onclick="copySelectedFsLog()">📋 Copy Selected</button>
+      <button class="btn btn-ghost btn-sm" onclick="downloadFsLogs()">⬇ Download</button>
+      <button class="btn btn-ghost btn-sm" onclick="clearVisibleFsLogs()">🧹 Clear UI</button>
+      <button class="btn btn-danger btn-sm" onclick="closeFullScreenLogs()">✕ Close</button>
+    </div>
+  </div>
+  <div class="fsl-toolbar">
+    <select id="fs-log-category" onchange="renderFsLogs()">
+      <option value="ALL">All Categories</option>
+      <option value="STRATEGY_2">Strategy 2</option>
+      <option value="STRATEGY_3">Strategy 3</option>
+      <option value="BROKER_ORDERS">Broker / Orders</option>
+      <option value="ENTRY_EXIT">Entry / Exit</option>
+      <option value="PENDING_ORDERS">Pending Orders</option>
+      <option value="DATABASE">Database</option>
+      <option value="SYSTEM">System</option>
+    </select>
+    <select id="fs-log-level" onchange="renderFsLogs()">
+      <option value="ALL">All Levels</option>
+      <option value="ERROR">Errors</option>
+      <option value="WARNING">Warnings</option>
+      <option value="REJECTED">Rejected</option>
+      <option value="ACCEPTED">Accepted</option>
+      <option value="SUCCESS">Success</option>
+      <option value="INFO">Info</option>
+    </select>
+    <select id="fs-log-client" onchange="renderFsLogs()">
+      <option value="ALL">All Clients</option>
+      <option value="SYSTEM">SYSTEM</option>
+    </select>
+    <input type="search" id="fs-log-search" placeholder="Search Candle range, EMA5, REJECTED, NIFTY, Order ID…" oninput="renderFsLogs()" style="flex:1;min-width:200px">
+  </div>
+  <div class="fsl-body" id="fs-logs-list">
+    <div class="empty-state"><span>📜</span>Waiting for system logs…</div>
+  </div>
+</div>
+
+<script>
+let fsLogsBuffer = [];
+let fsLastLogId = 0;
+let fsLogEventSource = null;
+let fsLogPollTimer = null;
+let fsLogPaused = false;
+let fsLogAutoScroll = true;
+let fsSelectedLogId = null;
+
+function populateFsLogClients() {
+  const sel = document.getElementById('fs-log-client');
+  if (!sel) return;
+  const cur = sel.value || 'ALL';
+  const baseOpts = '<option value="ALL">All Clients</option><option value="SYSTEM">SYSTEM</option>';
+  const userOpts = (allUsersCache || []).map(u => `<option value="${escHtml(u.user_id)}">${escHtml(u.user_id)} (${escHtml(u.name)})</option>`).join('');
+  sel.innerHTML = baseOpts + userOpts;
+  sel.value = cur;
+}
+
+function setFsConnStatus(text, bg, color) {
+  const el = document.getElementById('fs-log-conn-badge');
+  if (!el) return;
+  el.textContent = text;
+  el.style.background = bg;
+  el.style.color = color;
+}
+
+function openFullScreenLogs() {
+  populateFsLogClients();
+  document.getElementById('fullscreen-logs-overlay').classList.add('open');
+  startFsLogStream();
+}
+
+function closeFullScreenLogs() {
+  document.getElementById('fullscreen-logs-overlay').classList.remove('open');
+  stopFsLogStream();
+}
+
+function stopFsLogStream() {
+  if (fsLogEventSource) {
+    fsLogEventSource.close();
+    fsLogEventSource = null;
+  }
+  if (fsLogPollTimer) {
+    clearInterval(fsLogPollTimer);
+    fsLogPollTimer = null;
+  }
+}
+
+function startFsLogStream() {
+  stopFsLogStream();
+  if (!adminToken) return;
+  setFsConnStatus('🟡 CONNECTING…', '#451a03', '#fcd34d');
+  const url = `/admin/logs/stream?admin_token=${encodeURIComponent(adminToken)}&after_id=${fsLastLogId}`;
+  try {
+    fsLogEventSource = new EventSource(url);
+    fsLogEventSource.onopen = () => {
+      if (!fsLogPaused) setFsConnStatus('🟢 CONNECTED (LIVE)', '#064e3b', '#6ee7b7');
+    };
+    fsLogEventSource.onmessage = (ev) => {
+      if (fsLogPaused) return;
+      try {
+        const payload = JSON.parse(ev.data || '{}');
+        appendFsLogBatch(payload.logs || [], payload.last_id);
+        setFsConnStatus('🟢 CONNECTED (LIVE)', '#064e3b', '#6ee7b7');
+      } catch {}
+    };
+    fsLogEventSource.onerror = () => {
+      setFsConnStatus('🔴 DISCONNECTED — RECONNECTING…', '#450a0a', '#fca5a5');
+      if (fsLogEventSource) {
+        fsLogEventSource.close();
+        fsLogEventSource = null;
+      }
+      if (!fsLogPollTimer) {
+        fsLogPollTimer = setInterval(pollFsLogsFallback, 3000);
+      }
+    };
+  } catch {
+    setFsConnStatus('🔴 STREAM ERROR — POLLING', '#450a0a', '#fca5a5');
+    if (!fsLogPollTimer) {
+      fsLogPollTimer = setInterval(pollFsLogsFallback, 3000);
+    }
+  }
+}
+
+async function pollFsLogsFallback() {
+  if (fsLogPaused || !adminToken) return;
+  try {
+    const res = await fetch(`/admin/logs?admin_token=${encodeURIComponent(adminToken)}&after_id=${fsLastLogId}&limit=300`);
+    const data = await res.json();
+    if (data.error === 'Unauthorized') { closeFullScreenLogs(); adminLogout(); return; }
+    if (data.logs) {
+      appendFsLogBatch(data.logs, data.last_id);
+      setFsConnStatus('🟢 CONNECTED (POLL)', '#064e3b', '#6ee7b7');
+    }
+  } catch {
+    setFsConnStatus('🔴 DISCONNECTED', '#450a0a', '#fca5a5');
+  }
+}
+
+function appendFsLogBatch(batch, lastId) {
+  if (Array.isArray(batch) && batch.length) {
+    for (const item of batch) {
+      if (!fsLogsBuffer.some(x => x.id === item.id)) {
+        fsLogsBuffer.push(item);
+      }
+      if (item.id > fsLastLogId) fsLastLogId = item.id;
+    }
+    if (fsLogsBuffer.length > 2000) {
+      fsLogsBuffer = fsLogsBuffer.slice(-2000);
+    }
+    renderFsLogs();
+  }
+  if (lastId && lastId > fsLastLogId) fsLastLogId = lastId;
+  const upd = document.getElementById('fs-logs-updated');
+  if (upd) upd.textContent = `Updated: ${new Date().toLocaleTimeString('en-IN', {timeZone:'Asia/Kolkata', hour12:false})} IST`;
+}
+
+function getFilteredFsLogs() {
+  const cat = (document.getElementById('fs-log-category')?.value || 'ALL').toUpperCase();
+  const lvl = (document.getElementById('fs-log-level')?.value || 'ALL').toUpperCase();
+  const uid = (document.getElementById('fs-log-client')?.value || 'ALL').toUpperCase();
+  const q = (document.getElementById('fs-log-search')?.value || '').trim().toLowerCase();
+  return fsLogsBuffer.filter(item => {
+    if (cat !== 'ALL' && String(item.category || '').toUpperCase() !== cat) return false;
+    if (lvl !== 'ALL' && String(item.level || '').toUpperCase() !== lvl) return false;
+    if (uid !== 'ALL' && String(item.user_id || '').toUpperCase() !== uid) return false;
+    if (q) {
+      const hay = `${item.timestamp} ${item.level} ${item.category} ${item.user_id} ${item.strategy} ${item.message}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function renderFsLogs() {
+  const box = document.getElementById('fs-logs-list');
+  if (!box) return;
+  const rows = getFilteredFsLogs();
+  if (!rows.length) {
+    box.innerHTML = '<div class="empty-state"><span>📜</span>No matching log entries</div>';
+    return;
+  }
+  box.innerHTML = rows.map(item => {
+    const lvl = String(item.level || 'INFO').toUpperCase();
+    const selCls = item.id === fsSelectedLogId ? ' selected' : '';
+    const stratBadge = item.strategy ? `<span class="badge" style="background:#1e293b;color:#93c5fd">${escHtml(item.strategy)}</span>` : '';
+    return `<div class="fsl-row lvl-${escHtml(lvl)}${selCls}" onclick="selectFsLog(${item.id})">
+      <div class="fsl-meta">
+        <span style="color:#94a3b8">${escHtml(item.timestamp)}</span>
+        <span class="fsl-lvl fsl-lvl-${escHtml(lvl)}">${escHtml(lvl)}</span>
+        <span class="badge" style="background:#172554;color:#bfdbfe">${escHtml(item.category || 'SYSTEM')}</span>
+        <span class="badge" style="background:#1e293b;color:#e2e8f0">${escHtml(item.user_id || 'SYSTEM')}</span>
+        ${stratBadge}
+      </div>
+      <div>${escHtml(item.message)}</div>
+    </div>`;
+  }).join('');
+  if (fsLogAutoScroll) {
+    box.scrollTop = box.scrollHeight;
+  }
+}
+
+function selectFsLog(id) {
+  fsSelectedLogId = id;
+  renderFsLogs();
+}
+
+function toggleFsLogPause() {
+  fsLogPaused = !fsLogPaused;
+  const btn = document.getElementById('fs-log-pause-btn');
+  if (btn) btn.textContent = fsLogPaused ? '▶ Resume' : '⏸ Pause';
+  if (fsLogPaused) setFsConnStatus('⏸ PAUSED', '#451a03', '#fcd34d');
+  else setFsConnStatus('🟢 CONNECTED (LIVE)', '#064e3b', '#6ee7b7');
+}
+
+function toggleFsAutoScroll() {
+  fsLogAutoScroll = !fsLogAutoScroll;
+  const btn = document.getElementById('fs-log-autoscroll-btn');
+  if (btn) btn.textContent = `⬇ Auto-Scroll: ${fsLogAutoScroll ? 'ON' : 'OFF'}`;
+}
+
+function clearVisibleFsLogs() {
+  fsLogsBuffer = [];
+  fsSelectedLogId = null;
+  renderFsLogs();
+}
+
+async function copySelectedFsLog() {
+  const item = fsLogsBuffer.find(x => x.id === fsSelectedLogId) || fsLogsBuffer[fsLogsBuffer.length - 1];
+  if (!item) { showToast('No log entry to copy', '#f59e0b'); return; }
+  const txt = `[${item.timestamp}] [${item.level}] [${item.category}] [${item.user_id}] ${item.message}`;
+  try {
+    await navigator.clipboard.writeText(txt);
+    showToast('Copied log entry to clipboard', '#10b981');
+  } catch {
+    showToast('Clipboard copy failed', '#ef4444');
+  }
+}
+
+function downloadFsLogs() {
+  const rows = getFilteredFsLogs();
+  const content = rows.map(r => `[${r.timestamp}] [${r.level}] [${r.category}] [${r.user_id}] ${r.message}`).join('\n');
+  const blob = new Blob([content], {type: 'text/plain;charset=utf-8'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `system-logs-${new Date().toISOString().slice(0,19).replace(/[:T]/g,'-')}.txt`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
 </script>
 </body>
 </html>

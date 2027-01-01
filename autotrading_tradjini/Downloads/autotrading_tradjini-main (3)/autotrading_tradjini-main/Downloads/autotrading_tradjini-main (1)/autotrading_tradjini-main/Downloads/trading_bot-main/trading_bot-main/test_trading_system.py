@@ -1102,5 +1102,121 @@ class TestProductionSafetyFixes(unittest.TestCase):
         pending_orders.set_in_memory_pending(uid, None)
 
 
+class TestZAdminOpenTradesAndSystemLogs(unittest.TestCase):
+    def _ensure_shims(self):
+        import types
+        import sys
+        if pd is None and "pandas" not in sys.modules:
+            sys.modules["pandas"] = types.SimpleNamespace(DataFrame=object, DatetimeIndex=list, Timestamp=object)
+        if "yfinance" not in sys.modules:
+            try:
+                import yfinance  # noqa: F401
+            except Exception:
+                sys.modules["yfinance"] = types.SimpleNamespace(download=lambda *a, **k: None)
+
+    def test_admin_dashboard_exposes_open_trades_with_pending_orders_ok(self):
+        import types
+        from unittest import mock
+        self._ensure_shims()
+        import app as app_mod
+        import pending_orders
+
+        fake_tables = {
+            "users": [{"user_id": "CL1", "name": "Client One", "phone": "999", "status": "approved", "bot_running": True, "created_at": "2026-12-31T04:00:00Z"}],
+            "broker_configs": [{"user_id": "CL1", "updated_at": "2026-12-31T04:00:00Z"}],
+            "broker_sessions": [{"user_id": "CL1", "client_id": "C1", "is_active": True, "token_created_at": "2026-12-31T04:00:00Z"}],
+            "user_bot_configs": [{"user_id": "CL1", "strategy_name": "strategy_two", "index_name": "NIFTY", "mode": "1:2", "trading_mode": "BUYER", "updated_at": "2026-12-31T04:00:00Z"}],
+            "broker_trades": [{
+                "id": 77,
+                "bot_trade_uuid": "UUID-77",
+                "user_id": "CL1",
+                "symbol": "NIFTY 25000 PE",
+                "option_type": "PE",
+                "strategy_name": "strategy_two",
+                "index_name": "NIFTY",
+                "trading_mode": "BUYER",
+                "entry_order_side": "BUY",
+                "executed_price": 200.0,
+                "entry_filled_qty": 65,
+                "remaining_bot_qty": 65,
+                "index_entry_price": 25050.0,
+                "index_sl": 25070.0,
+                "index_target": 25010.0,
+                "status": "OPEN",
+                "entry_order_id": "OID-77",
+                "created_at": "2026-12-31T04:30:00Z",
+            }],
+        }
+
+        class _FakeQuery:
+            def __init__(self, tbl):
+                self._tbl = tbl
+            def select(self, *a, **kw): return self
+            def order(self, *a, **kw): return self
+            def eq(self, *a, **kw): return self
+            def execute(self):
+                return types.SimpleNamespace(data=fake_tables.get(self._tbl, []))
+
+        import supabase_client
+        fake_sb = types.SimpleNamespace(table=lambda name: _FakeQuery(name))
+        with mock.patch.object(app_mod, "validate_app_session", return_value="admin:root"), \
+             mock.patch.object(app_mod, "supabase", fake_sb), \
+             mock.patch.object(supabase_client, "supabase_retry", side_effect=lambda fn: fn()), \
+             mock.patch.object(app_mod, "get_user_trading_mode", return_value="BUYER"), \
+             mock.patch.object(app_mod, "is_account_approved", return_value=False), \
+             mock.patch.object(pending_orders, "get_unresolved_pending_order", return_value=None):
+            res = app_mod.admin_dashboard(admin_token="adm-tok")
+
+        self.assertIn("users", res)
+        self.assertEqual(len(res["users"]), 1)
+        u = res["users"][0]
+        self.assertTrue(u["has_open_position"])
+        self.assertEqual(u["open_positions_count"], 1)
+        self.assertEqual(len(u["open_trades"]), 1)
+        self.assertEqual(u["open_trades"][0]["trade_id"], 77)
+        self.assertEqual(u["open_trades"][0]["symbol"], "NIFTY 25000 PE")
+        self.assertEqual(u["open_trades"][0]["remaining_qty"], 65)
+        self.assertEqual(u["open_trades"][0]["trade_status"], "OPEN")
+
+    def test_admin_logs_auth_and_filtering_and_redaction(self):
+        from unittest import mock
+        self._ensure_shims()
+        import main
+        import app as app_mod
+
+        main.add_log("CL_LOG", "[STRATEGY_2][CANDLE_EVALUATION] Candle range 30.00 exceeds 25.00", level="REJECTED", category="STRATEGY_2", strategy="strategy_two")
+        main.add_log("CL_LOG", "api_key=SECRET_KEY_123")
+
+        with mock.patch.object(app_mod, "validate_app_session", return_value="CL_LOG"):
+            unauth = app_mod.admin_get_logs(admin_token="client-tok")
+        self.assertEqual(unauth.status_code, 401)
+
+        with mock.patch.object(app_mod, "validate_app_session", return_value="admin:root"):
+            ok = app_mod.admin_get_logs(admin_token="adm-tok", category="STRATEGY_2", search="exceeds 25.00")
+            all_res = app_mod.admin_get_logs(admin_token="adm-tok", user_id="CL_LOG")
+        self.assertEqual(ok["status"], "success")
+        self.assertTrue(any("exceeds 25.00" in x["message"] for x in ok["logs"]))
+        self.assertFalse(any("SECRET_KEY_123" in x["message"] for x in all_res["logs"]))
+
+    def test_strategy_three_logs_pattern_rejection_and_breakout_wait(self):
+        logs = []
+        st = strategy_three.make_empty_state()
+        st["first_high"] = 25100.0
+        st["first_low"] = 25050.0
+        st["direction"] = 1
+        st["direction_label"] = "BULLISH"
+        st["direction_bar_ts"] = datetime.datetime(2026, 12, 31, 10, 0)
+        st["last_direction_ts"] = datetime.datetime(2026, 12, 31, 10, 0)
+        st["trade_date"] = datetime.date(2026, 12, 31)
+
+        df = _MiniDataFrame([
+            {"timestamp_ist": datetime.datetime(2026, 12, 31, 9, 15), "open": 25060.0, "high": 25100.0, "low": 25050.0, "close": 25090.0},
+            {"timestamp_ist": datetime.datetime(2026, 12, 31, 10, 0), "open": 25105.0, "high": 25120.0, "low": 25102.0, "close": 25115.0},
+            {"timestamp_ist": datetime.datetime(2026, 12, 31, 10, 5), "open": 25115.0, "high": 25118.0, "low": 25105.0, "close": 25110.0},
+        ])
+        strategy_three.process_completed_candles("NIFTY", st, df, now_ist=datetime.datetime(2026, 12, 31, 10, 10), log_fn=logs.append)
+        self.assertTrue(any("[STRATEGY_3][PATTERN_REJECTED]" in m for m in logs))
+
+
 if __name__ == "__main__":
     unittest.main()

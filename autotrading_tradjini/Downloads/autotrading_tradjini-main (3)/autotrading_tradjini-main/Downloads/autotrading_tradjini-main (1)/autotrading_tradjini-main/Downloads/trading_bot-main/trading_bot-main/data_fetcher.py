@@ -1363,19 +1363,35 @@ def _update_shared_setup_and_signals(
             max_setup_age = 605 if strategy in ("strategy_one", "strategy_two") else 1800
             if time_diff > max_setup_age:
                 logging.info(f"[MARKET ENGINE] Setup expired for {index_name} {strategy} (next candle window ended). Clearing.")
+                try:
+                    import main
+                    main.add_system_log(
+                        f"[{index_name}] [{strategy.upper()}][EXPIRED] Setup expired (next candle window ended).",
+                        category="STRATEGY_2" if strategy == "strategy_two" else "SYSTEM",
+                        strategy=strategy,
+                        level="WARNING",
+                    )
+                except Exception:
+                    pass
                 SHARED_SETUPS[index_name][strategy] = None
                 setup = None
 
         if setup and live_ltp is not None:
-            if strategy == "strategy_two":
-                logging.info(
-                    f"[STRATEGY_TWO_BREAKDOWN_CHECK] index={index_name} ltp={live_ltp:.2f} setup_low={setup['low']:.2f}"
-                )
             if live_ltp < setup['low']:
                 t_s2_b = time.perf_counter()
                 data_fresh, fresh_reason = is_market_data_fresh(index_name)
                 if not data_fresh:
                     logging.warning(f"[STALE DATA PROTECTION] Blocked {index_name} {strategy} entry signal: {fresh_reason}")
+                    try:
+                        import main
+                        main.add_system_log(
+                            f"[{index_name}] [{strategy.upper()}][REJECTED] Live index LTP unavailable or stale ({fresh_reason}).",
+                            category="STRATEGY_2" if strategy == "strategy_two" else "SYSTEM",
+                            strategy=strategy,
+                            level="REJECTED",
+                        )
+                    except Exception:
+                        pass
                     return
 
                 logging.info(
@@ -1406,6 +1422,16 @@ def _update_shared_setup_and_signals(
                     f"[ENTRY_SIGNAL_CREATED] index={index_name} strategy={strategy} "
                     f"entry_price={live_ltp:.2f} setup_low={setup['low']:.2f}"
                 )
+                try:
+                    import main
+                    main.add_system_log(
+                        f"[{index_name}] [{strategy.upper()}][ACCEPTED] Breakdown confirmed: LTP {live_ltp:.2f} < Setup Low {setup['low']:.2f}. Entry signal created.",
+                        category="STRATEGY_2" if strategy == "strategy_two" else "ENTRY_EXIT",
+                        strategy=strategy,
+                        level="ACCEPTED",
+                    )
+                except Exception:
+                    pass
         elif setup and live_ltp is not None:
             prewarm_option_chain_for_setup(index_name, float(live_ltp), option_types=("CE", "PE"))
 
@@ -1970,11 +1996,23 @@ def broadcast_strategy_three_log(message: str) -> None:
     logging.info(f"[STRATEGY THREE] {ts_msg}")
     try:
         import main
+        main.add_system_log(
+            ts_msg,
+            user_id="SYSTEM",
+            category="STRATEGY_3",
+            strategy="strategy_three",
+        )
         with main.bot_lock:
             for u_id, bot_info in list(main.running_bots.items()):
                 cfg = bot_info.get("config", {})
                 if cfg.get("strategy") in ("strategy_three", "strategy_two_and_three"):
-                    main.add_log(u_id, ts_msg)
+                    main.add_log(
+                        u_id,
+                        ts_msg,
+                        category="STRATEGY_3",
+                        strategy="strategy_three",
+                        mirror_to_system=False,
+                    )
     except Exception:
         pass
 

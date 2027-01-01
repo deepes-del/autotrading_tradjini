@@ -13,6 +13,7 @@ import uuid
 import logging
 import datetime
 import threading
+from collections import deque
 import pytz
 import config
 import data_fetcher
@@ -37,20 +38,171 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(message)s')
 running_bots: dict = {}   # user_id -> {"thread": Thread, "config": dict}
 bot_lock = threading.Lock()
 user_logs: dict = {}       # user_id -> [str, ...]
+system_logs: deque = deque(maxlen=2000)
+_system_log_lock = threading.Lock()
+_system_log_cond = threading.Condition(_system_log_lock)
+_system_log_seq = 0
 
 
 
 # ── Logging helpers ──────────────────────────────────────────
 
 def safe_log(message: str) -> str:
-    blocked = ["password", "api_key", "totp", "access_token"]
+    blocked = ["password", "api_key", "totp", "access_token", "trading_pin", "secret_key"]
     for word in blocked:
         if word in message.lower():
             return "[SENSITIVE DATA HIDDEN]"
     return message
 
 
-def add_log(user_id: str, message: str, event_dt=None) -> None:
+def _infer_log_metadata(
+    message: str,
+    level: str | None = None,
+    category: str | None = None,
+    strategy: str | None = None,
+) -> tuple[str, str, str]:
+    up = str(message or "").upper()
+    inferred_strategy = strategy or ""
+    if not inferred_strategy:
+        if "[STRATEGY_2]" in up or "[STRATEGY 2]" in up or "[STRATEGY TWO]" in up or "STRATEGY_TWO" in up:
+            inferred_strategy = "strategy_two"
+        elif "[STRATEGY_3]" in up or "[STRATEGY 3]" in up or "[STRATEGY THREE]" in up or "STRATEGY_THREE" in up:
+            inferred_strategy = "strategy_three"
+        elif "[STRATEGY 1]" in up or "STRATEGY_ONE" in up:
+            inferred_strategy = "strategy_one"
+
+    inferred_cat = category or ""
+    if not inferred_cat:
+        if "PENDING" in up or "ORDER_PENDING" in up or "RECONCIL" in up:
+            inferred_cat = "PENDING_ORDERS"
+        elif "SUPABASE" in up or "DATABASE" in up or "BROKER_TRADES" in up:
+            inferred_cat = "DATABASE"
+        elif (
+            "ORDER SUBMITTED" in up
+            or "BROKER ACKNOWLEDGED" in up
+            or "OPTION" in up
+            or "BROKER" in up
+            or "TRADEJINI" in up
+        ):
+            inferred_cat = "BROKER_ORDERS"
+        elif (
+            "ENTRY" in up
+            or "EXIT" in up
+            or "SL HIT" in up
+            or "TARGET HIT" in up
+            or "TRADE CLOSED" in up
+            or "EXECUTED" in up
+        ):
+            inferred_cat = "ENTRY_EXIT"
+        elif inferred_strategy == "strategy_two":
+            inferred_cat = "STRATEGY_2"
+        elif inferred_strategy == "strategy_three":
+            inferred_cat = "STRATEGY_3"
+        else:
+            inferred_cat = "SYSTEM"
+
+    inferred_lvl = level or ""
+    if not inferred_lvl:
+        if "[ERROR]" in up or "❌" in message or "🚨" in message or "FAILED" in up or "EXCEPTION" in up:
+            inferred_lvl = "ERROR"
+        elif "[WARNING]" in up or "⚠️" in message or "STALE" in up or "EXPIRED" in up or "TIMEOUT" in up:
+            inferred_lvl = "WARNING"
+        elif "REJECTED" in up or "IGNORED" in up:
+            inferred_lvl = "REJECTED"
+        elif "ACCEPTED" in up or "DETECTED" in up or "CONFIRMED" in up:
+            inferred_lvl = "ACCEPTED"
+        elif "✅" in message or "SUCCESS" in up or "EXECUTED" in up or "CLOSED" in up:
+            inferred_lvl = "SUCCESS"
+        else:
+            inferred_lvl = "INFO"
+
+    return inferred_lvl, inferred_cat, inferred_strategy
+
+
+def add_system_log(
+    message: str,
+    user_id: str | None = None,
+    level: str | None = None,
+    category: str | None = None,
+    strategy: str | None = None,
+    event_dt=None,
+) -> dict | None:
+    global _system_log_seq
+    sanitized = safe_log(str(message or ""))
+    if sanitized != "[SENSITIVE DATA HIDDEN]":
+        sanitized = config.ensure_ist_timestamp(sanitized, event_dt=event_dt)
+    lvl, cat, strat = _infer_log_metadata(sanitized, level=level, category=category, strategy=strategy)
+    ts_str = config.format_ist_timestamp(event_dt)
+    with _system_log_cond:
+        _system_log_seq += 1
+        entry = {
+            "id": _system_log_seq,
+            "timestamp": ts_str,
+            "epoch": time.time(),
+            "level": lvl,
+            "category": cat,
+            "user_id": user_id or "SYSTEM",
+            "strategy": strat,
+            "message": sanitized,
+        }
+        system_logs.append(entry)
+        _system_log_cond.notify_all()
+    return entry
+
+
+def get_system_logs(
+    after_id: int = 0,
+    limit: int = 300,
+    category: str | None = None,
+    level: str | None = None,
+    user_id: str | None = None,
+    search: str | None = None,
+) -> tuple[list[dict], int]:
+    cat_f = str(category or "").strip().upper()
+    lvl_f = str(level or "").strip().upper()
+    uid_f = str(user_id or "").strip().upper()
+    q_f = str(search or "").strip().lower()
+    with _system_log_lock:
+        snapshot = list(system_logs)
+        latest_id = _system_log_seq
+
+    filtered: list[dict] = []
+    for item in snapshot:
+        if item["id"] <= after_id:
+            continue
+        if cat_f and cat_f != "ALL" and item["category"] != cat_f:
+            continue
+        if lvl_f and lvl_f != "ALL" and item["level"] != lvl_f:
+            continue
+        if uid_f and item["user_id"].upper() != uid_f:
+            continue
+        if q_f:
+            hay = f"{item['timestamp']} {item['level']} {item['category']} {item['user_id']} {item['strategy']} {item['message']}".lower()
+            if q_f not in hay:
+                continue
+        filtered.append(item)
+
+    if limit > 0 and len(filtered) > limit:
+        filtered = filtered[-limit:]
+    return filtered, latest_id
+
+
+def wait_for_log_event(last_id: int, timeout: float = 15.0) -> int:
+    with _system_log_cond:
+        if _system_log_seq <= last_id:
+            _system_log_cond.wait(timeout=timeout)
+        return _system_log_seq
+
+
+def add_log(
+    user_id: str,
+    message: str,
+    event_dt=None,
+    level: str | None = None,
+    category: str | None = None,
+    strategy: str | None = None,
+    mirror_to_system: bool = True,
+) -> None:
     if not user_id:
         return
     # Sanitise before storing — never persist sensitive data in user_logs
@@ -62,6 +214,15 @@ def add_log(user_id: str, message: str, event_dt=None) -> None:
     if len(user_logs[user_id]) > 200:
         user_logs[user_id].pop(0)
     user_logs[user_id].append(message)
+    if mirror_to_system:
+        add_system_log(
+            message=message,
+            user_id=user_id,
+            level=level,
+            category=category,
+            strategy=strategy,
+            event_dt=event_dt,
+        )
     try:
         print(f"[LOG][{user_id}] {message}")
     except UnicodeEncodeError:
@@ -2487,9 +2648,10 @@ def _run_bot_logic(user_config: dict) -> None:
 
         # ── Update Candle Data ──────
         global_df = data_fetcher.MARKET_DATA_CACHE.get(user_index)
-        setup = data_fetcher.SHARED_SETUPS.get(user_index, {}).get(user_strategy)
+        s2_like_strat = "strategy_two" if user_strategy in ("strategy_two", "strategy_two_and_three") else user_strategy
+        setup = data_fetcher.SHARED_SETUPS.get(user_index, {}).get(s2_like_strat)
 
-        if user_strategy in ["strategy_one", "strategy_two"] and global_df is not None and not global_df.empty:
+        if user_strategy in ["strategy_one", "strategy_two", "strategy_two_and_three"] and global_df is not None and not global_df.empty:
             latest = global_df.iloc[-1]
             s_time = setup['time'] if setup else (latest['timestamp_ist'] if 'timestamp_ist' in latest else global_df.index[-1])
 
@@ -2499,46 +2661,105 @@ def _run_bot_logic(user_config: dict) -> None:
 
                 had_old_setup = get_setup(user_id) is not None
                 if had_old_setup:
-                    add_log(user_id, f"♻️ Previous setup invalidated — new candle formed")
+                    add_log(user_id, f"♻️ Previous setup invalidated — new candle formed", category="STRATEGY_2" if s2_like_strat == "strategy_two" else "SYSTEM", strategy=s2_like_strat)
 
                 clear_setup(user_id)
 
                 c_win = config.format_candle_window_ist(s_time, 5)
-                add_log(
-                    user_id,
-                    f"[{strat_display_name.upper()}] CANDLE DATA\n"
-                    f"Index: {user_index}\n"
-                    f"Candle Time: {c_win}\n"
-                    f"Timeframe: 5 Minutes | Status: COMPLETED\n"
-                    f"Open: {latest['open']:.2f} | High: {latest['high']:.2f} | Low: {latest['low']:.2f} | Close: {latest['close']:.2f}\n"
-                    f"EMA5: {latest['EMA5']:.2f}",
-                )
+                c_open = float(latest['open'])
+                c_high = float(latest['high'])
+                c_low = float(latest['low'])
+                c_close = float(latest['close'])
+                c_ema = float(latest['EMA5'])
+                c_range = round(c_high - c_low, 2)
+                max_rng = float(getattr(strategy_two, "MAX_CANDLE_SIZE", 25.0))
+                ema_ok = c_low > c_ema
+                size_ok = c_range <= max_rng
 
-                if setup:
-                    set_setup(user_id, setup)
-                    if user_strategy == "strategy_two":
-                        candle_size = setup['high'] - setup['low']
+                if s2_like_strat == "strategy_two":
+                    reasons_list = []
+                    if not ema_ok:
+                        reasons_list.append(f"Candle low {c_low:.2f} <= EMA5 {c_ema:.2f}")
+                    if not size_ok:
+                        reasons_list.append(f"Candle range {c_range:.2f} exceeds maximum allowed range {max_rng:.2f}")
+                    eval_res = "ACCEPTED" if (ema_ok and size_ok and setup is not None) else "REJECTED"
+                    reason_str = (
+                        f"Low {c_low:.2f} > EMA5 {c_ema:.2f} and range {c_range:.2f} <= {max_rng:.2f}"
+                        if eval_res == "ACCEPTED"
+                        else ("; ".join(reasons_list) if reasons_list else "Setup expired or unavailable")
+                    )
+                    add_log(
+                        user_id,
+                        f"[STRATEGY_2][CANDLE_EVALUATION]\n"
+                        f"Client: {user_id}\n"
+                        f"Index: {user_index}\n"
+                        f"Candle Time: {c_win}\n"
+                        f"Open: {c_open:.2f} | High: {c_high:.2f} | Low: {c_low:.2f} | Close: {c_close:.2f}\n"
+                        f"Candle Range: {c_range:.2f} | Maximum Allowed Range: {max_rng:.2f}\n"
+                        f"EMA5: {c_ema:.2f}\n"
+                        f"EMA Condition: {'PASSED' if ema_ok else 'FAILED'}\n"
+                        f"Candle Size Condition: {'PASSED' if size_ok else 'FAILED'}\n"
+                        f"RESULT: {eval_res}\n"
+                        f"REASON: {reason_str}",
+                        level=eval_res,
+                        category="STRATEGY_2",
+                        strategy="strategy_two",
+                    )
+                    if setup:
+                        set_setup(user_id, setup)
                         add_log(
                             user_id,
-                            f"✅ [STRATEGY 2] Setup Activated ({c_win}) | Size={candle_size:.2f} pts <= 25.00 | "
-                            f"Waiting for breakdown below {setup['low']:.2f}",
+                            f"[STRATEGY_2][ACCEPTED] Valid setup detected ({c_win}) — Waiting for breakdown below {setup['low']:.2f}",
+                            level="ACCEPTED",
+                            category="STRATEGY_2",
+                            strategy="strategy_two",
                         )
-                    else:
-                        add_log(user_id, f"🧠 Setup detected ({c_win}) — Waiting for breakdown below {setup['low']:.2f}")
                 else:
-                    rej_reason = "Low <= EMA5" if float(latest['low']) <= float(latest['EMA5']) else "Candle size > 25.00 pts"
-                    add_log(user_id, f"❌ [STRATEGY 2] Setup Rejected ({c_win}) — Reason: {rej_reason}")
+                    add_log(
+                        user_id,
+                        f"[{strat_display_name.upper()}] CANDLE DATA\n"
+                        f"Index: {user_index}\n"
+                        f"Candle Time: {c_win}\n"
+                        f"Timeframe: 5 Minutes | Status: COMPLETED\n"
+                        f"Open: {c_open:.2f} | High: {c_high:.2f} | Low: {c_low:.2f} | Close: {c_close:.2f}\n"
+                        f"EMA5: {c_ema:.2f}",
+                    )
+                    if setup:
+                        set_setup(user_id, setup)
+                        add_log(user_id, f"🧠 Setup detected ({c_win}) — Waiting for breakdown below {setup['low']:.2f}")
+                    else:
+                        rej_reason = "Low <= EMA5" if not ema_ok else "Candle size > 25.00 pts"
+                        add_log(user_id, f"❌ [{strat_display_name.upper()}] Setup Rejected ({c_win}) — Reason: {rej_reason}")
 
         setup = get_setup(user_id)
 
         # ── Expire stale setup (next 5m candle window = 605s) ───
-        if setup and user_strategy in ["strategy_one", "strategy_two"]:
+        if setup and user_strategy in ["strategy_one", "strategy_two", "strategy_two_and_three"]:
             s_time_dt = setup['time']
             time_diff = (ist_now.replace(tzinfo=None) - s_time_dt.replace(tzinfo=None)).total_seconds()
             if time_diff > 605:
-                add_log(user_id, "♻️ Setup expired — trigger candle ended without breakdown")
+                add_log(user_id, "♻️ Setup expired — trigger candle ended without breakdown", level="WARNING", category="STRATEGY_2" if s2_like_strat == "strategy_two" else "SYSTEM", strategy=s2_like_strat)
                 clear_setup(user_id)
                 setup = None
+            elif s2_like_strat == "strategy_two" and active_trade is None:
+                now_mono = time.monotonic()
+                last_s2_wait = float(running_bots.get(user_id, {}).get("_last_s2_wait_log_ts") or 0.0)
+                if now_mono - last_s2_wait >= 15.0:
+                    if user_id in running_bots:
+                        running_bots[user_id]["_last_s2_wait_log_ts"] = now_mono
+                    snap = data_fetcher.get_live_index_ltp_snapshot(user_index)
+                    cur_ltp = snap.get("ltp")
+                    is_fresh, fresh_msg = data_fetcher.is_market_data_fresh(user_index)
+                    ltp_txt = f"{float(cur_ltp):.2f}" if cur_ltp is not None else "UNAVAILABLE"
+                    add_log(
+                        user_id,
+                        f"[STRATEGY_2][WAITING] Setup High={setup['high']:.2f} | Setup Low={setup['low']:.2f} | "
+                        f"EMA5={setup['ema']:.2f} | Breakdown Level=<{setup['low']:.2f} | "
+                        f"Latest LTP={ltp_txt} | Fresh={'YES' if is_fresh else f'NO ({fresh_msg})'} | Triggered=NO",
+                        level="INFO" if is_fresh else "WARNING",
+                        category="STRATEGY_2",
+                        strategy="strategy_two",
+                    )
 
         # ── Open trade monitoring ──────────────────────────────
         if active_trade is not None:

@@ -1112,6 +1112,8 @@ def select_option_by_premium_range(
         return None, None, None, None
 
     best = max(live_eligible, key=lambda c: c["ltp"])
+    sorted_cands = sorted(live_eligible, key=lambda c: c["ltp"], reverse=True)
+    cands_summary = ", ".join(f"{c['symbol']}@₹{c['ltp']:.2f}" for c in sorted_cands[:5])
     data_fetcher.OPTION_SELECT_STATUS[user_id] = {
         "selected_symbol": best["symbol"],
         "selected_ltp": best["ltp"],
@@ -1121,9 +1123,20 @@ def select_option_by_premium_range(
     logging.info(
         f"[OPTION_SELECTED] user={user_id} sym={best['symbol']} token={best['token']} strike={best['strike']} "
         f"expiry={best['expiry']} ltp=₹{best['ltp']:.2f} "
-        f"(highest of {len(eligible)} eligible in ₹{min_premium:.0f}-₹{max_premium:.0f}, "
+        f"(highest of {len(live_eligible)} eligible in ₹{min_premium:.0f}-₹{max_premium:.0f}: {cands_summary}, "
         f"duration_s={round(time.monotonic() - scan_start, 2)}, timeouts={timeout_count})"
     )
+    try:
+        import main
+        main.add_log(
+            user_id,
+            f"🎯 [OPTION_SELECTED] {best['symbol']} @ ₹{best['ltp']:.2f} "
+            f"(highest live premium among {len(live_eligible)} eligible in ₹{min_premium:.0f}-₹{max_premium:.0f}: {cands_summary})",
+            category="BROKER_ORDERS",
+            level="ACCEPTED",
+        )
+    except Exception:
+        pass
     return best["token"], best["symbol"], best["ltp"], best["expiry"]
 
 
